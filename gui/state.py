@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 import re
 import subprocess
@@ -22,7 +23,9 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
 from yaml import YAMLError
 
-from agent.accounts import AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS
+from agent.accounts import (
+    AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS, ROTATION_PLAN_PREFIX, RotationSchedule,
+)
 from agent.craft_service import (
     DEPARTMENTS,
     DEPARTMENT_LABELS,
@@ -575,6 +578,11 @@ class AppState(QObject):
         self._pending_tasks: deque[RunnerTask] = deque()
         self._after_tasks: Callable[[], None] | None = None
         self._batch_results: dict[int, AccountRunExit] | None = None
+        self._rotation_schedule: RotationSchedule | None = None
+        self._rotation_task_name = ""
+        self._rotation_next_run_at: float | None = None
+        self._rotation_wake_at: float | None = None
+        self._rotation_nav_retries: dict[int, int] = {}
         self._stop_requested = False
         self._shell_launching = False
         self.rotation_summary = ""
@@ -647,11 +655,25 @@ class AppState(QObject):
         return AccountPaths(self.account_slot)
 
     def set_qq_account_count(self, count: int) -> None:
-        if not self.is_running and self.qq_slots_supported:
+        if (not self.is_running and self.qq_slots_supported and type(count) is int
+                and DEFAULT_ACCOUNT_SLOT <= count <= MAX_ACCOUNT_SLOTS):
+            if count > self.qq_account_count and not self._prepare_account_configs(count):
+                return
             self.save_gui_settings({
                 "qq_account_count": count,
                 "qq_account_slot": min(self.account_slot, count),
             })
+
+    def _prepare_account_configs(self, count: int) -> bool:
+        # 首轮开始前建立独立队列，避免其他账号复制到账号 1 扣减后的配方。
+        for slot in range(DEFAULT_ACCOUNT_SLOT + 1, count + 1):
+            try:
+                AccountPaths(slot).ensure_user_config()
+            except OSError as exc:
+                self.toast_requested.emit("error", f"无法初始化账号 {slot} 的配置", str(exc))
+                self.settings_updated.emit(dict(self.gui_settings))
+                return False
+        return True
 
     def select_qq_account(self, slot: int) -> None:
         if not self.is_running and self.qq_slots_supported and 1 <= slot <= self.qq_account_count:
@@ -977,11 +999,11 @@ class AppState(QObject):
 
     @property
     def is_running(self) -> bool:
-        return self._runner_proc is not None or self._shell_launching
+        return self._runner_proc is not None or self._shell_launching or self.rotation_running
 
     @property
     def can_stop_task(self) -> bool:
-        return self._runner_proc is not None and not self._stop_requested
+        return (self._runner_proc is not None or self.rotation_running) and not self._stop_requested
 
     def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
         if self.is_running:
@@ -996,19 +1018,26 @@ class AppState(QObject):
             task_label = f"账号 {slot} · {task_label}"
         self._start_tasks([*prep, RunnerTask(slot, task_name, task_label, dry_run=dry_run)])
 
-    def start_qq_rotation(self, task_name: str) -> None:
+    def start_qq_rotation(self, task_name: str, *, loop: bool = False) -> None:
         if self.is_running or not self.qq_slots_supported or self.qq_account_count < 2:
             return
         if task_name not in ("BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry"):
             raise ValueError("QQ 轮换需要单次收菜任务")
-        slots = range(DEFAULT_ACCOUNT_SLOT, self.qq_account_count + 1)
-        tasks = [
-            RunnerTask(slot, task_name, f"轮换收菜 · 账号 {slot}/{self.qq_account_count}", rotation=True)
-            for slot in slots
-        ]
+        if not self._prepare_account_configs(self.qq_account_count):
+            return
+        tasks = self._close_other_profiles(DEFAULT_ACCOUNT_SLOT)
+        self._rotation_task_name = task_name
         self._batch_results = {}
-        self._set_rotation_summary("正在轮换收菜…")
-        self._start_tasks([*self._close_other_profiles(DEFAULT_ACCOUNT_SLOT), *tasks])
+        if loop:
+            self._rotation_schedule = RotationSchedule(self.qq_account_count)
+        else:
+            tasks.extend(self._rotation_task(slot) for slot in range(1, self.qq_account_count + 1))
+        self._set_rotation_summary("正在循环轮换收菜…" if loop else "正在轮换收菜…")
+        self._start_tasks(tasks)
+
+    def _rotation_task(self, slot: int) -> RunnerTask:
+        mode = "循环轮换收菜" if self._rotation_schedule is not None else "轮换收菜"
+        return RunnerTask(slot, self._rotation_task_name, f"{mode} · 账号 {slot}/{self.qq_account_count}", rotation=True)
 
     def _close_other_profiles(self, slot: int) -> list[RunnerTask]:
         return [
@@ -1026,6 +1055,8 @@ class AppState(QObject):
     def _advance_tasks(self) -> None:
         if self._pending_tasks:
             self._start_runner(self._pending_tasks.popleft())
+        elif self._rotation_schedule is not None:
+            self._advance_rotation_loop(time.time())
         elif self._after_tasks is not None:
             launch = self._after_tasks
             self._after_tasks = None
@@ -1033,7 +1064,33 @@ class AppState(QObject):
         else:
             self._finish_tasks()
 
+    def _advance_rotation_loop(self, now: float) -> None:
+        schedule = self._rotation_schedule
+        if schedule is None or self._runner_proc is not None or self._stop_requested:
+            return
+        upcoming = schedule.next_account()
+        if upcoming is None:
+            self._finish_tasks(interrupted=True)
+            return
+        slot, due_at = upcoming
+        if due_at <= now:
+            self._rotation_wake_at = None
+            self._set_rotation_summary(self._rotation_results_text() or "正在循环轮换收菜…")
+            self._start_runner(self._rotation_task(slot))
+            return
+
+        self._rotation_wake_at = due_at
+        wake_time = datetime.fromtimestamp(due_at).strftime("%m-%d %H:%M:%S")
+        label = f"等待账号 {slot} · {wake_time}"
+        if self._current_task_label != label:
+            self._current_task_label = label
+            summary = self._rotation_results_text()
+            self._set_rotation_summary(f"下次收菜：账号 {slot}，{wake_time}\n{summary}")
+            self.log_received.emit(f"[GUI] 循环轮换等待中，预计 {wake_time} 再次处理账号 {slot}")
+            self.task_state_changed.emit(True, label)
+
     def _start_runner(self, task: RunnerTask) -> None:
+        self._rotation_next_run_at = None
         args = ["-X", "utf8", "-u", str(PROJECT_ROOT / "maa_runner.py"), "--account-slot", str(task.slot)]
         if task.close_shell:
             args.append("--close-existing-shell")
@@ -1043,7 +1100,7 @@ class AppState(QObject):
                 if not isinstance(ucfg, dict):
                     raise ValueError("制造配置必须是 YAML 键值表")
                 keepalive = int(ucfg.get("cloud_keepalive_interval") or 180)
-            except (OSError, TypeError, ValueError, YAMLError) as exc:
+            except (OSError, TypeError, ValueError, OverflowError, YAMLError) as exc:
                 self.log_received.emit(f"[GUI] 无法读取账号 {task.slot} 的配置：{exc}")
                 self._handle_task_result(task, AccountRunExit.UNSAFE_TO_SWITCH, crashed=True)
                 return
@@ -1063,6 +1120,11 @@ class AppState(QObject):
                 args.append("--dry-run")
             if task.rotation:
                 args.append("--finish-and-close")
+                if self._rotation_schedule is not None:
+                    args.extend(["--rotation-loop-step", str(self._rotation_nav_retries.get(task.slot, 0))])
+                    peer_due = self._rotation_schedule.next_other_due(task.slot)
+                    if peer_due is not None:
+                        args.extend(["--rotation-peer-due-at", str(peer_due)])
         proc = QProcess(self)
         proc.setWorkingDirectory(str(PROJECT_ROOT))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -1088,7 +1150,10 @@ class AppState(QObject):
 
     def stop_maa_task(self) -> None:
         proc = self._runner_proc
-        if not self.can_stop_task or proc is None:
+        if not self.can_stop_task:
+            return
+        if proc is None:
+            self._finish_tasks(stopped=True)
             return
         self._stop_requested = True
         self._pending_tasks.clear()
@@ -1112,8 +1177,22 @@ class AppState(QObject):
                 self._handle_runner_log(clean)
 
     def _handle_runner_log(self, line: str) -> None:
+        task = self._runner_task
+        if self._rotation_schedule is not None and task and task.rotation and line.startswith(ROTATION_PLAN_PREFIX):
+            try:
+                plan = json.loads(line[len(ROTATION_PLAN_PREFIX):])
+                due_at = float(plan["next_run_at"])
+                datetime.fromtimestamp(due_at)  # 验证为本机可显示的有限时间戳。
+                retries = plan["nav_retries"]
+                if due_at <= 0 or type(retries) is not int or retries not in range(3):
+                    raise ValueError
+                self._rotation_next_run_at = due_at
+                self._rotation_nav_retries[task.slot] = retries
+            except (KeyError, OSError, OverflowError, TypeError, ValueError):
+                self.log_received.emit("[GUI] 子进程返回了无效的轮换唤醒计划")
+            return
         self.log_received.emit(line)
-        if self._runner_task and self._runner_task.slot == self.account_slot and not self._runner_task.close_shell:
+        if task and task.slot == self.account_slot and not task.close_shell:
             self._parse_log_line(line)
 
     def _on_proc_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
@@ -1133,13 +1212,17 @@ class AppState(QObject):
         proc.deleteLater()
         self._cloud_sleeping_until = ""
         self.log_received.emit(f"═══ 任务结束 [{task.label}] (exit={exit_code}) ═══")
-        if task.slot == self.account_slot and not task.close_shell:
-            self._refresh_account_snapshot()
-            if not task.dry_run and task.name in (
-                "BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry", "BlackSiteProfitLoopEntry", "BlackSiteCraftLoopEntry"
-            ):
-                self.queue_updated.emit()
-        self._handle_task_result(task, exit_code, crashed=exit_status != QProcess.ExitStatus.NormalExit)
+        try:
+            if task.slot == self.account_slot and not task.close_shell:
+                self._refresh_account_snapshot()
+                if not task.dry_run and task.name in (
+                    "BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry", "BlackSiteProfitLoopEntry", "BlackSiteCraftLoopEntry"
+                ):
+                    self.queue_updated.emit()
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            self.log_received.emit(f"[GUI] 无法刷新账号 {task.slot} 的状态：{exc}")
+        finally:
+            self._handle_task_result(task, exit_code, crashed=exit_status != QProcess.ExitStatus.NormalExit)
 
     def _refresh_account_snapshot(self) -> None:
         self.profit_plan = load_cached_profit_plan(self.account.profit_plan) or {}
@@ -1171,11 +1254,20 @@ class AppState(QObject):
                     result = AccountRunExit(exit_code)
                 except ValueError:
                     pass
+            schedule = self._rotation_schedule
+            if (schedule is not None and self._rotation_next_run_at is None
+                    and result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL)):
+                self.log_received.emit(f"[GUI] 账号 {task.slot} 已关闭外壳，但未收到下一次唤醒时间")
+                result = AccountRunExit.FAILED
             reason = ACCOUNT_RUN_LABELS[result]
             self.log_received.emit(f"[GUI] 账号 {task.slot}：{reason}")
             if self._batch_results is not None:
                 self._batch_results[task.slot] = result
             if result != AccountRunExit.UNSAFE_TO_SWITCH:
+                if schedule is not None:
+                    scheduled = schedule.record_result(task.slot, result, time.time(), self._rotation_next_run_at)
+                    if result == AccountRunExit.FAILED and not scheduled:
+                        self.log_received.emit(f"[GUI] 账号 {task.slot} 已达到连续重试上限，本次循环暂停该账号")
                 self._advance_tasks()
             else:
                 batch = self._batch_results is not None
@@ -1193,12 +1285,23 @@ class AppState(QObject):
         self.rotation_summary = summary
         self.rotation_summary_changed.emit(summary)
 
+    def _rotation_results_text(self) -> str:
+        return " · ".join(
+            f"账号 {slot} {ACCOUNT_RUN_LABELS[result]}" for slot, result in (self._batch_results or {}).items()
+        )
+
     def _finish_tasks(self, *, stopped: bool = False, interrupted: bool = False) -> None:
         self._pending_tasks.clear()
         self._after_tasks = None
+        self._rotation_schedule = None
+        self._rotation_task_name = ""
+        self._rotation_next_run_at = None
+        self._rotation_wake_at = None
+        self._rotation_nav_retries.clear()
         self._stop_requested = False
         self._current_task_label = ""
         results = self._batch_results
+        summary = self._rotation_results_text()
         self._batch_results = None
         self.task_state_changed.emit(False, "")
         if results is not None:
@@ -1207,14 +1310,13 @@ class AppState(QObject):
                 title = "轮换已暂停"
             elif stopped:
                 title = "轮换已停止"
-            summary = " · ".join(
-                f"账号 {slot} {ACCOUNT_RUN_LABELS[result]}" for slot, result in results.items()
-            )
             if stopped or interrupted:
                 pending = [str(slot) for slot in range(1, self.qq_account_count + 1) if slot not in results]
                 if pending:
                     summary = " · ".join(filter(None, (summary, f"未运行账号 {'、'.join(pending)}")))
-            self._set_rotation_summary(summary or title)
+                self._set_rotation_summary(f"{title} · {summary}" if summary else title)
+            else:
+                self._set_rotation_summary(summary or title)
             all_finished = bool(results) and all(result == AccountRunExit.FINISHED for result in results.values())
             level = "success" if all_finished and not stopped else "warning"
             self.toast_requested.emit(level, title, summary or title)
@@ -1258,7 +1360,12 @@ class AppState(QObject):
                 continue
             b = self.benches[dep]
             status = str(item.get("status") or "unknown")
-            finish_ts = float(item.get("finish_ts") or 0.0)
+            try:
+                finish_ts = float(item.get("finish_ts") or 0.0)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if not math.isfinite(finish_ts):
+                continue
             note = str(item.get("note") or "")
             if running and (
                 (b.status == "starting" and status == "idle")
@@ -1407,6 +1514,8 @@ class AppState(QObject):
 
     def _on_second_tick(self) -> None:
         now = time.time()
+        if self._rotation_wake_at is not None and now >= self._rotation_wake_at:
+            self._advance_rotation_loop(now)
         changed = False
         completed_now = False
         for b in self.benches.values():

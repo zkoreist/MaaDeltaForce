@@ -138,6 +138,16 @@
         "post_delay": 3000
     },
     "CloudStartLoginRequired": {
+        "recognition": "Or",
+        "any_of": [
+            "CloudStartLoginPrompt"
+        ],
+        "action": "StopTask",
+        "focus": {
+            "Node.Recognition.Succeeded": "START 云游戏尚未登录，请先在套壳窗口中手动扫码登录后重试。"
+        }
+    },
+    "CloudStartLoginPrompt": {
         "recognition": "OCR",
         "expected": [
             "扫码\\s*登录",
@@ -150,10 +160,7 @@
             780,
             480
         ],
-        "action": "StopTask",
-        "focus": {
-            "Node.Recognition.Succeeded": "START 云游戏尚未登录，请先在套壳窗口中手动扫码登录后重试。"
-        }
+        "action": "DoNothing"
     },
     "CloudLoginScreenConfirmed": {
         "recognition": "Or",
@@ -167,7 +174,7 @@
         "recognition": "And",
         "all_of": [
             "CloudExitStartLogo",
-            "CloudStartLoginRequired"
+            "CloudStartLoginPrompt"
         ],
         "action": "DoNothing"
     },

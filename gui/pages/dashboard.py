@@ -257,6 +257,9 @@ class DashboardPage(ScrollArea):
         self.btn_rotate = PushButton(FluentIcon.SYNC, "轮换收菜", self.account_card)
         self.btn_rotate.setToolTip("从账号 1 开始，每个启用的账号收菜并制造一次")
         account_row.addWidget(self.btn_rotate)
+        self.btn_rotate_loop = PushButton(FluentIcon.PLAY, "循环轮换收菜", self.account_card)
+        self.btn_rotate_loop.setToolTip("先轮换所有启用账号一次，之后按各账号的完工时间自动收菜")
+        account_row.addWidget(self.btn_rotate_loop)
         account_row.addStretch(1)
         account_layout.addLayout(account_row)
         self.account_hint = CaptionLabel(
@@ -429,7 +432,8 @@ class DashboardPage(ScrollArea):
         self.btn_stop.clicked.connect(self.state.stop_maa_task)
         self.spin_account_count.valueChanged.connect(self.state.set_qq_account_count)
         self.combo_account.currentIndexChanged.connect(self._on_account_changed)
-        self.btn_rotate.clicked.connect(self._on_start_rotation)
+        self.btn_rotate.clicked.connect(lambda: self._on_start_rotation(loop=False))
+        self.btn_rotate_loop.clicked.connect(lambda: self._on_start_rotation(loop=True))
         self.btn_shell.clicked.connect(lambda: self.state.launch_cloud_shell())
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
         self.btn_exit_cloud.clicked.connect(lambda: self.state.start_maa_task("ExitCloudGameEntry", "退出云游戏"))
@@ -480,6 +484,8 @@ class DashboardPage(ScrollArea):
         mode = str(self.state.gui_settings.get("plan_mode", "profit"))
         count = self.state.qq_account_count
         self.account_card.setVisible(self.state.qq_slots_supported)
+        multiple_accounts = self.state.qq_slots_supported and count > 1
+        self.btn_loop.setText("当前账号无人值守循环" if multiple_accounts else "启动无人值守循环")
         self.spin_account_count.blockSignals(True)
         self.spin_account_count.setValue(count)
         self.spin_account_count.blockSignals(False)
@@ -489,7 +495,8 @@ class DashboardPage(ScrollArea):
             self.combo_account.addItems([f"账号 {slot}" for slot in range(1, count + 1)])
         self.combo_account.setCurrentIndex(self.state.account_slot - 1)
         self.combo_account.blockSignals(False)
-        self.btn_rotate.setEnabled(count > 1 and not self.state.is_running)
+        self.btn_rotate.setEnabled(multiple_accounts and not self.state.is_running)
+        self.btn_rotate_loop.setEnabled(multiple_accounts and not self.state.is_running)
 
         self.combo_env.blockSignals(True)
         self.combo_env.setCurrentIndex(1 if env == "dev" else 0)
@@ -569,13 +576,13 @@ class DashboardPage(ScrollArea):
         label = "单次联机收菜与制造" if is_profit else "单次静态队列制造"
         self.state.start_maa_task(task, label)
 
-    def _on_start_rotation(self) -> None:
+    def _on_start_rotation(self, *, loop: bool) -> None:
         task = (
             "BlackSiteProfitCraftEntry"
             if self.state.gui_settings.get("plan_mode", "profit") == "profit"
             else "BlackSiteAutoCraftEntry"
         )
-        self.state.start_qq_rotation(task)
+        self.state.start_qq_rotation(task, loop=loop)
 
     def _on_start_dry(self) -> None:
         is_profit = self.state.gui_settings.get("plan_mode", "profit") == "profit"
@@ -594,7 +601,10 @@ class DashboardPage(ScrollArea):
         self.combo_env.setEnabled(not running)
         self.combo_account.setEnabled(not running)
         self.spin_account_count.setEnabled(not running)
-        self.btn_rotate.setEnabled(not running and self.state.qq_account_count > 1)
+        rotation_available = not running and self.state.qq_slots_supported and self.state.qq_account_count > 1
+        self.btn_rotate.setEnabled(rotation_available)
+        self.btn_rotate_loop.setEnabled(rotation_available)
+        self.combo_mode.setEnabled(not self.state.rotation_running)
 
         if running:
             self.run_badge.setText(f"● 运行中 · {label}")

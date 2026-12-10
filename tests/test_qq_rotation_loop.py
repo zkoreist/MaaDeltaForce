@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+import unittest
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication, QProcess
+
+from agent.accounts import AccountPaths, AccountRunExit
+from agent.craft_service import consume_queue_item, load_user_config
+from gui import state as gui
+
+
+class RotationLoopTests(unittest.TestCase):
+    ENTRY = "BlackSiteAutoCraftEntry"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QCoreApplication.instance() or QCoreApplication([])
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.account = partial(AccountPaths, project_root=self.root)
+        self.account(1).user_config.write_text("{}\n", encoding="utf-8")
+        self.enterContext(patch.multiple(
+            gui,
+            PROJECT_ROOT=self.root,
+            GUI_SETTINGS_PATH=self.root / "settings.json",
+            GUI_SESSION_LOG_PATH=self.root / "session.log",
+            RELEASE_MODE_PATH=self.root / "release_mode.json",
+            AccountPaths=self.account,
+        ))
+        self.enterContext(patch.object(gui, "_find_preview_hwnd", return_value=None))
+        self.start = self.enterContext(patch.object(QProcess, "start"))
+        self.output = self.enterContext(patch.object(QProcess, "readAllStandardOutput", return_value=b""))
+        self.clock = self.enterContext(patch.object(gui.time, "time", return_value=1_800_000_000.0))
+        self.state = gui.AppState()
+        self.state.set_qq_account_count(2)
+        self.addCleanup(self.state._tick_timer.stop)
+        self.addCleanup(self.state._preview_timer.stop)
+
+    def launched_slots(self) -> list[int]:
+        slots = []
+        for call in self.start.call_args_list:
+            args = call.args[1]
+            self.assertIn("--finish-and-close", args)
+            self.assertEqual(args[args.index("--task") + 1], self.ENTRY)
+            slots.append(int(args[args.index("--account-slot") + 1]))
+        return slots
+
+    def finish(
+        self, result: AccountRunExit = AccountRunExit.FINISHED, *, ready_in: int | None = 3600, nav_retries: int = 0,
+    ) -> None:
+        proc = self.state._runner_proc
+        self.assertIsNotNone(proc)
+        if result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL) and ready_in is not None:
+            plan = {"next_run_at": self.clock.return_value + ready_in, "nav_retries": nav_retries}
+            self.output.return_value = f"QQ_ROTATION_PLAN {json.dumps(plan)}\n".encode()
+            proc.readyReadStandardOutput.emit()
+            self.output.return_value = b""
+        proc.finished.emit(int(result), QProcess.ExitStatus.NormalExit)
+
+    def tick_after(self, seconds: int) -> None:
+        self.clock.return_value += seconds
+        self.state._tick_timer.timeout.emit()
+
+    def test_all_enabled_counts_run_a_fair_first_pass_and_tied_deadlines(self) -> None:
+        for count in range(2, 6):
+            with self.subTest(count=count):
+                self.start.reset_mock()
+                self.state.set_qq_account_count(count)
+                self.state.start_qq_rotation(self.ENTRY, loop=True)
+                slots = list(range(1, count + 1))
+                for _ in slots:
+                    self.finish(ready_in=60)
+                self.assertEqual(self.launched_slots(), slots)
+                self.assertIsNone(self.state._runner_proc)
+
+                self.tick_after(60)
+                for _ in slots:
+                    # A slot becoming ready immediately must still yield to its waiting peers.
+                    self.finish(ready_in=0)
+                self.assertEqual(self.launched_slots(), slots + slots + [1])
+                self.state.stop_maa_task()
+                self.finish()
+                self.tick_after(120)
+                self.assertEqual(self.launched_slots(), slots + slots + [1])
+                self.assertFalse(self.state.is_running)
+
+    def test_fifth_slot_recovers_while_login_and_verification_slots_stay_suspended(self) -> None:
+        now = self.clock.return_value
+        self.state.set_qq_account_count(5)
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.finish(ready_in=100)
+        self.finish(ready_in=200)
+        self.finish(AccountRunExit.NEEDS_LOGIN)
+        self.finish(AccountRunExit.NEEDS_SECURITY_VERIFICATION)
+        self.finish(AccountRunExit.FAILED)
+
+        self.tick_after(3)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4, 5, 5])
+        args = self.start.call_args.args[1]
+        self.assertEqual(float(args[args.index("--rotation-peer-due-at") + 1]), now + 100)
+        self.finish(AccountRunExit.PARTIAL, ready_in=97, nav_retries=2)
+        self.tick_after(97)
+        self.finish(ready_in=1000)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4, 5, 5, 1, 5])
+        args = self.start.call_args.args[1]
+        self.assertEqual(args[args.index("--rotation-loop-step") + 1], "2")
+        self.assertEqual(float(args[args.index("--rotation-peer-due-at") + 1]), now + 200)
+        self.finish(AccountRunExit.UNSAFE_TO_SWITCH)
+        self.tick_after(86400)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4, 5, 5, 1, 5])
+        self.assertFalse(self.state.is_running)
+
+    def test_missing_slots_take_queue_snapshot_before_first_slot_consumes_a_recipe(self) -> None:
+        # A restored five-slot setting can predate the creation of the individual profiles.
+        self.state.save_gui_settings({"qq_account_count": 5})
+        first_config = self.account(1).user_config
+        first_config.write_text("tech:\n  - [first-recipe, 2]\n", encoding="utf-8")
+        existing_config = self.account(2).ensure_user_config()
+        existing_config.write_text("tech:\n  - [custom-recipe, 7]\n", encoding="utf-8")
+        for slot in (3, 4, 5):
+            self.assertFalse(self.account(slot).user_config.exists())
+
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.assertEqual(self.launched_slots(), [1])
+        consume_queue_item("tech", first_config)
+        self.assertEqual(load_user_config(first_config)["tech"], [["first-recipe", 1]])
+        self.assertEqual(load_user_config(existing_config)["tech"], [["custom-recipe", 7]])
+        for slot in (3, 4, 5):
+            self.assertEqual(load_user_config(self.account(slot).user_config)["tech"], [["first-recipe", 2]])
+
+    def test_revisits_only_due_slots_and_runs_one_process_at_a_time(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.finish(ready_in=7200, nav_retries=1)
+        self.finish(ready_in=3600, nav_retries=2)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        self.assertTrue(self.state.is_running)
+        self.assertTrue(self.state.rotation_running)
+        self.assertTrue(self.state.can_stop_task)
+        self.assertIsNone(self.state._runner_proc)
+
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.state.start_maa_task("BlackSiteCraftLoopEntry", "单账号循环")
+        self.state.set_qq_account_count(5)
+        self.tick_after(1)
+        self.assertEqual(self.state.qq_account_count, 2)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        self.tick_after(3600)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+        self.tick_after(3600)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+        self.finish()
+        self.assertEqual(self.launched_slots(), [1, 2, 2, 1])
+        retry_counts = []
+        for call in self.start.call_args_list:
+            args = call.args[1]
+            retry_counts.append(int(args[args.index("--rotation-loop-step") + 1]))
+        self.assertEqual(retry_counts, [0, 0, 2, 1])
+
+    def test_stop_while_waiting_cancels_wakeup_and_allows_fresh_start(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.finish()
+        self.finish()
+        self.state.stop_maa_task()
+        self.assertFalse(self.state.is_running)
+        self.assertFalse(self.state.rotation_running)
+        self.assertFalse(self.state.can_stop_task)
+        self.tick_after(86400)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.assertEqual(self.launched_slots(), [1, 2, 1])
+
+    def test_login_and_verification_suspend_only_affected_accounts(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.finish(AccountRunExit.NEEDS_LOGIN)
+        self.finish()
+        self.tick_after(3600)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+        self.finish(AccountRunExit.NEEDS_SECURITY_VERIFICATION)
+        self.assertFalse(self.state.is_running)
+        self.tick_after(86400)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+
+    def test_unconfirmed_shell_exit_stops_every_account(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        with patch.object(self.state, "_refresh_account_snapshot", side_effect=OSError("snapshot unavailable")):
+            self.finish(AccountRunExit.UNSAFE_TO_SWITCH)
+        self.tick_after(86400)
+        self.assertFalse(self.state.is_running)
+        self.assertEqual(self.launched_slots(), [1])
+
+    def test_invalid_keepalive_in_fifth_slot_leaves_loop_stoppable_and_restartable(self) -> None:
+        self.state.set_qq_account_count(5)
+        self.account(5).user_config.write_text("cloud_keepalive_interval: .inf\n", encoding="utf-8")
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        for _ in range(4):
+            self.finish()
+        self.assertFalse(self.state.is_running)
+        self.tick_after(86400)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4])
+        self.account(5).user_config.write_text("{}\n", encoding="utf-8")
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4, 1])
+
+    def test_runner_crash_stops_even_if_other_accounts_are_due(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.state._runner_proc.finished.emit(0, QProcess.ExitStatus.CrashExit)
+        self.tick_after(86400)
+        self.assertFalse(self.state.is_running)
+        self.assertEqual(self.launched_slots(), [1])
+
+    def test_missing_report_retries_later_without_reusing_previous_slot_plan(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.finish(ready_in=86400)
+        self.finish(ready_in=None)
+        self.tick_after(1)
+        self.assertTrue(self.state.is_running)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        self.tick_after(43200)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+
+    def test_existing_rotation_finishes_after_one_pass(self) -> None:
+        self.state.start_qq_rotation(self.ENTRY)
+        self.finish()
+        self.finish()
+        self.tick_after(86400)
+        self.assertFalse(self.state.is_running)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        for call in self.start.call_args_list:
+            self.assertNotIn("--rotation-loop-step", call.args[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

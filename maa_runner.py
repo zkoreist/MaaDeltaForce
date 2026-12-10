@@ -26,8 +26,11 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 from maa.toolkit import Toolkit
 
-from agent.accounts import AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS
-from agent.actions import BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
+from agent.accounts import (
+    AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS, MAX_REBIND_RETRIES,
+    REBIND_RETRY_DELAY, ROTATION_PLAN_PREFIX,
+)
+from agent.actions import ROTATION_LOGIN_OVERRIDE, BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
 from cdp_controller import CdpCloudController
 from launch_cloud_shell import cloud_shell_window_title
 
@@ -401,6 +404,11 @@ def main() -> int:
     shell_mode = parser.add_mutually_exclusive_group()
     shell_mode.add_argument("--finish-and-close", action="store_true", help="完成一轮收菜后确认退出云游戏并关闭外壳")
     shell_mode.add_argument("--close-existing-shell", action="store_true", help="确认已打开外壳的云游戏已退出后关闭外壳")
+    parser.add_argument(
+        "--rotation-loop-step", type=int, choices=range(3), metavar="NAV_RETRIES",
+        help="多账号循环专用：沿用该账号的连续导航重试次数，回报下一次唤醒时间",
+    )
+    parser.add_argument("--rotation-peer-due-at", type=float, help="其他轮换账号的最早唤醒时间戳")
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
     parser.add_argument(
         "--task",
@@ -424,6 +432,10 @@ def main() -> int:
     parser.add_argument("--test-image", default="", help="使用本地静态截图离线验证 Pipeline 与 OCR")
     args = parser.parse_args()
     strict = args.finish_and_close or args.close_existing_shell
+    if args.rotation_loop_step is not None and not args.finish_and_close:
+        parser.error("--rotation-loop-step 需要 --finish-and-close")
+    if args.rotation_peer_due_at is not None and args.rotation_loop_step is None:
+        parser.error("--rotation-peer-due-at 需要 --rotation-loop-step")
     prod_cloud = args.env == "prod" and args.controller in (None, "cloud")
     if (args.account_slot != DEFAULT_ACCOUNT_SLOT or strict) and not prod_cloud:
         parser.error("账号轮换和额外账号槽位需要 prod 环境的 Win32 云游戏控制器")
@@ -567,13 +579,15 @@ def _run_task(args: argparse.Namespace) -> int:
             if strict:
                 cap_param["finish_and_close"] = args.finish_and_close
                 cap_param["close_existing_shell"] = args.close_existing_shell
-                override["CloudStartLoginRequired"] = {"action": "DoNothing"}
+                if args.rotation_loop_step is not None:
+                    cap_param["rotation_nav_retries"] = args.rotation_loop_step
+                    cap_param["rotation_peer_due_at"] = args.rotation_peer_due_at
+                override.update(ROTATION_LOGIN_OVERRIDE)
             override[args.task] = {"custom_action_param": cap_param}
         return override
 
     cycle_idx = 0
     consecutive_rebinds = 0
-    max_consecutive_rebinds = 5
 
     while not stop_requested:
         pipeline_override = _build_override(cycle_idx)
@@ -595,7 +609,10 @@ def _run_task(args: argparse.Namespace) -> int:
             if stop_requested:
                 tasker.post_stop().wait()
                 return AccountRunExit.UNSAFE_TO_SWITCH
-            return _finish_account_task(account.slot, hwnd, orchestrator, close_only=args.close_existing_shell)
+            result = _finish_account_task(account.slot, hwnd, orchestrator, close_only=args.close_existing_shell)
+            if result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL) and orchestrator.last_sleep_request:
+                print(ROTATION_PLAN_PREFIX + json.dumps(orchestrator.last_sleep_request), flush=True)
+            return result
 
         detail = job.wait().get()
         req = orchestrator.last_sleep_request if runner_managed_cloud_loop else None
@@ -651,18 +668,18 @@ def _run_task(args: argparse.Namespace) -> int:
         if action == "rebind_shell_and_retry":
             consecutive_rebinds += 1
             reason = str(req.get("reason") or "云游戏窗口已关闭或无法截图")
-            if consecutive_rebinds > max_consecutive_rebinds:
+            if consecutive_rebinds > MAX_REBIND_RETRIES:
                 print(
-                    f"[Runner][{args.env.upper()}] ❌ 连续 {max_consecutive_rebinds} 次重连云游戏外壳均失败（{reason}），中止任务"
+                    f"[Runner][{args.env.upper()}] ❌ 连续 {MAX_REBIND_RETRIES} 次重连云游戏外壳均失败（{reason}），中止任务"
                 )
                 return 1
             print(
                 f"[Runner][{args.env.upper()}] 检测到云游戏外壳失联（{reason}），"
-                f"正在自动重新拉起外壳并重连（第 {consecutive_rebinds}/{max_consecutive_rebinds} 次）..."
+                f"正在自动重新拉起外壳并重连（第 {consecutive_rebinds}/{MAX_REBIND_RETRIES} 次）..."
             )
             # 先尝试清理可能残留的无响应旧外壳，再重新拉起干净实例
             close_cloud_shell_windows(args.env, account_slot=account.slot)
-            for _ in range(3):
+            for _ in range(REBIND_RETRY_DELAY):
                 if stop_requested:
                     return 0
                 time.sleep(1)

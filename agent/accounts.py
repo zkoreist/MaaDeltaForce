@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from enum import IntEnum
@@ -10,6 +11,9 @@ from tempfile import NamedTemporaryFile
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ACCOUNT_SLOT = 1
 MAX_ACCOUNT_SLOTS = 5
+MAX_REBIND_RETRIES = 5
+REBIND_RETRY_DELAY = 3
+ROTATION_PLAN_PREFIX = "QQ_ROTATION_PLAN "
 
 
 class AccountRunExit(IntEnum):
@@ -19,6 +23,50 @@ class AccountRunExit(IntEnum):
     PARTIAL = 22
     NEEDS_SECURITY_VERIFICATION = 23
     FAILED = 24
+
+
+class RotationSchedule:
+    """Track the next unattended run for each account using the runner's wake times."""
+
+    def __init__(self, account_count: int) -> None:
+        if type(account_count) is not int or not 1 <= account_count <= MAX_ACCOUNT_SLOTS:
+            raise ValueError(f"账号数量必须是 1–{MAX_ACCOUNT_SLOTS} 的整数")
+        self._due = {slot: 0.0 for slot in range(1, account_count + 1)}
+        self._retries: dict[int, int] = {}
+
+    def next_account(self) -> tuple[int, float] | None:
+        # min preserves insertion order for ties, including the initial pass.
+        return min(self._due.items(), key=lambda entry: entry[1], default=None)
+
+    def next_other_due(self, slot: int) -> float | None:
+        return min((due for other, due in self._due.items() if other != slot), default=None)
+
+    def record_result(
+        self, slot: int, result: AccountRunExit, now: float, next_run_at: float | None = None
+    ) -> bool:
+        """Reschedule a safely closed account. Return False if it now needs intervention."""
+        if result == AccountRunExit.UNSAFE_TO_SWITCH:
+            self._due.clear()
+            return False
+        # Reinsert at the back so another account with the same deadline runs first.
+        if self._due.pop(slot, None) is None:
+            return False
+        if result in (AccountRunExit.NEEDS_LOGIN, AccountRunExit.NEEDS_SECURITY_VERIFICATION):
+            return False
+
+        if result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL) and (
+            next_run_at is not None and math.isfinite(next_run_at) and next_run_at > 0
+        ):
+            self._retries.pop(slot, None)
+            self._due[slot] = max(now, next_run_at)
+            return True
+
+        retries = self._retries.get(slot, 0)
+        if retries >= MAX_REBIND_RETRIES:
+            return False
+        self._retries[slot] = retries + 1
+        self._due[slot] = now + REBIND_RETRY_DELAY
+        return True
 
 
 @dataclass(frozen=True)

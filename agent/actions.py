@@ -6,6 +6,7 @@ import re
 import time
 import traceback
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -39,12 +40,35 @@ from agent.profit_service import (
 )
 
 
+ROTATION_LOGIN_OVERRIDE = {
+    "CloudStartLoginRequired": {"any_of": ["CloudLoginScreenConfirmed"], "action": "DoNothing"}
+}
+
+
 class SecurityVerifyRequiredError(RuntimeError):
     """交易处购买触发账号安全验证（如 G.T.I. SECURITY 扫码解锁），需立即中止本轮避免加重风控。"""
 
 
 class StartLoginRequiredError(RuntimeError):
     """当前 START 会话需要用户重新扫码登录。"""
+
+
+@dataclass(frozen=True)
+class CycleWait:
+    wait_sec: int
+    exit_min_wait: int
+    wake_lead: int
+    auto_exit: bool
+
+    @property
+    def should_exit(self) -> bool:
+        return self.auto_exit and self.wait_sec >= self.exit_min_wait
+
+    @property
+    def next_visit_delay(self) -> int:
+        if self.should_exit:
+            return max(30, self.wait_sec - self.wake_lead)
+        return self.wait_sec
 
 
 class BlackSiteFetchProfitsAction(CustomAction):
@@ -115,6 +139,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self.last_sleep_request: dict[str, Any] | None = None
         self.last_cycle_status = AccountRunExit.FAILED
         self.last_exit_confirmed = False
+        self._consecutive_nav_retries = 0
 
     # ---------- MaaFramework 原子操作封装（全 720p 坐标） ----------
 
@@ -932,7 +957,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             if finish_and_close:
                 context.run_task(
                     "EnterBlackSiteEntry",
-                    pipeline_override={"CloudStartLoginRequired": {"action": "DoNothing"}},
+                    pipeline_override=ROTATION_LOGIN_OVERRIDE,
                 )
             else:
                 context.run_task("EnterBlackSiteEntry")
@@ -1075,7 +1100,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             if state == -2:
                 if dep in failed_deps:
                     print(f"  - {label}({dep:<7}): 空闲中（本轮候选均未成功，已跳过立即重试）")
-                    if dep in navigation_failed_deps and getattr(self, "_consecutive_nav_retries", 0) < 2:
+                    if dep in navigation_failed_deps and self._consecutive_nav_retries < 2:
                         # 偶发导航点击漏进列表页时 60 秒内快速补试（最多连续 2 次，避免持续遮挡导致无限空转）
                         remain_times.append(30)
                 else:
@@ -1094,13 +1119,14 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     f"{state // 3600}:{(state % 3600) // 60:02d}:{state % 60:02d}"
                 )
         if navigation_failed_deps:
-            self._consecutive_nav_retries = getattr(self, "_consecutive_nav_retries", 0) + 1
+            self._consecutive_nav_retries += 1
         else:
             self._consecutive_nav_retries = 0
         return remain_times, stash_full_deps, failed_deps
 
     def _sleep_with_keepalive(self, context: Context, total_sec: int, interval: int) -> None:
-        wake_at = datetime.now() + timedelta(seconds=total_sec)
+        wake_ts = time.time() + total_sec
+        wake_at = datetime.fromtimestamp(wake_ts)
         print(
             f"[MaaCraft] 等待 {total_sec // 3600}:{(total_sec % 3600) // 60:02d}:{total_sec % 60:02d} "
             f"（预计 {wake_at.strftime('%H:%M:%S')} 激活，保活间隔={interval}s）"
@@ -1110,7 +1136,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         while remaining > 0 and not context.tasker.stopping:
             step = min(remaining, interval if interval > 0 else 5)
             for _ in range(step):
-                if context.tasker.stopping:
+                if context.tasker.stopping or time.time() >= wake_ts:
                     return
                 time.sleep(1)
             remaining -= step
@@ -1153,9 +1179,28 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self.last_cycle_status = AccountRunExit.FINISHED
         try:
             if not close_only:
-                _, stash_full, failed = self._run_one_cycle(context, params, cycle_idx)
-                if stash_full or failed:
-                    self.last_cycle_status = AccountRunExit.PARTIAL
+                nav_retries = params.get("rotation_nav_retries")
+                if nav_retries is not None:
+                    self._consecutive_nav_retries = int(nav_retries)
+                while not context.tasker.stopping:
+                    remain_times, stash_full, failed = self._run_one_cycle(context, params, cycle_idx)
+                    self.last_cycle_status = AccountRunExit.PARTIAL if stash_full or failed else AccountRunExit.FINISHED
+                    if nav_retries is None:
+                        break
+                    wait = self._cycle_wait(params, remain_times, stash_full, failed)
+                    next_run_at = time.time() + wait.next_visit_delay
+                    peer_due = params.get("rotation_peer_due_at", 0.0)
+                    if not wait.should_exit and (peer_due is None or next_run_at < peer_due):
+                        self._sleep_with_keepalive(context, wait.wait_sec, int(params.get("keepalive_interval", 180)))
+                        # 系统休眠或时钟调整可能让其他账号在等待期间也已到期。
+                        if peer_due is None or time.time() < peer_due:
+                            cycle_idx += 1
+                            continue
+                    self.last_sleep_request = {
+                        "next_run_at": next_run_at,
+                        "nav_retries": min(2, self._consecutive_nav_retries),
+                    }
+                    break
         except StartLoginRequiredError as exc:
             print(f"[MaaCraft] {exc}")
             self.last_cycle_status = AccountRunExit.NEEDS_LOGIN
@@ -1215,6 +1260,32 @@ class BlackSiteCraftOrchestrator(CustomAction):
             traceback.print_exc()
             return CustomAction.RunResult(success=False)
 
+    def _cycle_wait(
+        self, params: dict[str, Any], remain_times: list[int], stash_full_deps: set[str], failed_deps: set[str]
+    ) -> CycleWait:
+        # 单账号与轮换均在每轮结束后读取当前账号的设置。
+        user_cfg = load_user_config(self.account.ensure_user_config())
+        retry = int(params.get("stash_full_retry_interval") or user_cfg.get("stash_full_retry_interval") or 1800)
+        if retry <= 0:
+            retry = 1800
+        if remain_times:
+            wait_sec = min(remain_times) + 30
+        elif stash_full_deps:
+            print(f"[MaaCraft] 所有可操作部门均因仓库满暂停，将在 {retry // 60} 分钟后复检")
+            wait_sec = retry
+        elif failed_deps:
+            names = "、".join(DEPARTMENT_LABELS[d] for d in DEPARTMENTS if d in failed_deps)
+            print(f"[MaaCraft] {names} 本轮候选均未成功，将在 {retry // 60} 分钟后重试（避免无限滚动）")
+            wait_sec = retry
+        else:
+            wait_sec = 60
+        return CycleWait(
+            wait_sec=wait_sec,
+            exit_min_wait=int(params.get("cloud_exit_min_wait") or user_cfg.get("cloud_exit_min_wait") or 600),
+            wake_lead=int(params.get("cloud_wake_lead_seconds") or user_cfg.get("cloud_wake_lead_seconds") or 150),
+            auto_exit=self._resolve_bool_setting(params, user_cfg, "auto_exit_cloud_on_wait", True),
+        )
+
     def _run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         params: dict[str, Any] = {}
         if argv.custom_action_param:
@@ -1273,57 +1344,26 @@ class BlackSiteCraftOrchestrator(CustomAction):
             if not loop or dry_run:
                 return CustomAction.RunResult(success=True)
 
-            # 每轮实时重读 user_config，支持运行中在 GUI 设置页动态切换
-            user_cfg = load_user_config(self.account.ensure_user_config())
-            stash_full_retry = int(
-                params.get("stash_full_retry_interval")
-                or user_cfg.get("stash_full_retry_interval")
-                or 1800
-            )
-            auto_exit_cloud = self._resolve_bool_setting(params, user_cfg, "auto_exit_cloud_on_wait", True)
-            exit_min_wait = int(
-                params.get("cloud_exit_min_wait")
-                or user_cfg.get("cloud_exit_min_wait")
-                or 600
-            )
-            wake_lead = int(
-                params.get("cloud_wake_lead_seconds")
-                or user_cfg.get("cloud_wake_lead_seconds")
-                or 150
-            )
-
-            if remain_times:
-                wait_sec = min(remain_times) + 30
-            elif stash_full_deps:
-                print(f"[MaaCraft] 所有可操作部门均因仓库满暂停，将在 {stash_full_retry // 60} 分钟后复检")
-                wait_sec = stash_full_retry
-            elif failed_deps:
-                names = "、".join(DEPARTMENT_LABELS[d] for d in DEPARTMENTS if d in failed_deps)
-                print(f"[MaaCraft] {names} 本轮候选均未成功，将在 {stash_full_retry // 60} 分钟后重试（避免无限滚动）")
-                wait_sec = stash_full_retry
-            else:
-                wait_sec = 60
-
-            if auto_exit_cloud and wait_sec >= exit_min_wait and not context.tasker.stopping:
+            wait = self._cycle_wait(params, remain_times, stash_full_deps, failed_deps)
+            if wait.should_exit and not context.tasker.stopping:
                 print(
-                    f"[MaaCraft] 距下次收菜还需 {wait_sec // 3600}:{(wait_sec % 3600) // 60:02d}:{wait_sec % 60:02d} "
-                    f"（>= {exit_min_wait // 60} 分钟），自动退出云游戏以节省时长..."
+                    f"[MaaCraft] 距下次收菜还需 {wait.wait_sec // 3600}:{(wait.wait_sec % 3600) // 60:02d}:{wait.wait_sec % 60:02d} "
+                    f"（>= {wait.exit_min_wait // 60} 分钟），自动退出云游戏以节省时长..."
                 )
                 if self._exit_cloud_game_for_wait(context):
-                    sleep_sec = max(30, wait_sec - wake_lead)
                     if runner_handles_shell_sleep:
                         # 交由 maa_runner 关闭云游戏外壳并休眠，唤醒时再重新拉起干净外壳并重绑控制器
                         self.last_sleep_request = {
                             "action": "close_shell_and_sleep",
-                            "sleep_sec": sleep_sec,
-                            "wake_lead": wake_lead,
+                            "sleep_sec": wait.next_visit_delay,
+                            "wake_lead": wait.wake_lead,
                             "cycle_idx": cycle_idx,
                         }
                         return CustomAction.RunResult(success=True)
-                    self._sleep_while_exited(context, sleep_sec, wake_lead)
+                    self._sleep_while_exited(context, wait.next_visit_delay, wait.wake_lead)
                     continue
                 print("[MaaCraft] 未确认退回 START 主页，回退为在线保活等待")
 
-            self._sleep_with_keepalive(context, wait_sec, keepalive_interval)
+            self._sleep_with_keepalive(context, wait.wait_sec, keepalive_interval)
 
         return CustomAction.RunResult(success=True)
