@@ -121,6 +121,21 @@ class NativeMaaTests(unittest.TestCase):
         ).wait()
         self.assertTrue(job.succeeded, f"Security verify missed: {seen}")
 
+    def test_rotation_login_requires_start_context_or_qq_form(self) -> None:
+        login_text = (430, 290, "扫码登录", 30)
+        cases = [
+            ("generic_prompt", [login_text], False),
+            ("start_dialog", [(25, 20, "START", 30), login_text], True),
+            ("qq_form", [(430, 290, "账号密码登录", 30)], True),
+        ]
+        for name, lines, expected in cases:
+            with self.subTest(name=name):
+                image = _make_synthetic_frame(self.temp_dir / f"{name}.png", lines)
+                tasker, _, controller = self.make_tasker(image)
+                job = tasker.post_task("CloudLoginScreenConfirmed").wait()
+                self.assertEqual(job.succeeded, expected)
+                controller.touch_down.assert_not_called()
+
     def test_observation_notice_clicks_confirm_and_ignores_plain_confirm(self) -> None:
         tasker_obs, _, ctrl_obs = self.make_tasker(self.observation_img)
         job_obs = tasker_obs.post_task(

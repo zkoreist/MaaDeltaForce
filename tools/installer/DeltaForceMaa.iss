@@ -42,7 +42,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; 保留用户已修改的 user_config.yaml（仅在不存在时写入默认模板）
 Source: "{#SourceDir}\user_config.yaml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "user_config.yaml,cloud-shell\cache\*,debug\*,captures\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "user_config.yaml,cloud-shell\cache\*,config\accounts\*,debug\*,captures\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

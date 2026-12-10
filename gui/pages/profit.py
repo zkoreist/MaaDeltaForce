@@ -53,7 +53,7 @@ class ProfitPage(ScrollArea):
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         title_col.addWidget(TitleLabel("实时收益排行", container))
-        self.sub_lbl = CaptionLabel("数据源: moligod.com · 按每小时净收益排序（已自动扣除手续费与材料成本）", container)
+        self.sub_lbl = CaptionLabel("", container)
         title_col.addWidget(self.sub_lbl)
         top.addLayout(title_col, 1)
 
@@ -164,6 +164,7 @@ class ProfitPage(ScrollArea):
 
         self.state.profit_plan_updated.connect(self._render_plan)
         self.state.excludes_updated.connect(self._render_excludes)
+        self.state.task_state_changed.connect(lambda running, _: self.btn_sync_cfg.setEnabled(not running))
 
     def refresh_theme(self) -> None:
         pal = surface_palette()
@@ -184,7 +185,7 @@ class ProfitPage(ScrollArea):
 
     def _render_plan(self, plan: dict) -> None:
         ts = (plan or {}).get("generated_at_text", "--")
-        self.sub_lbl.setText(f"数据源: moligod.com · 快照时间: {ts} · 按每小时净收益排序")
+        self.sub_lbl.setText(f"账号 {self.state.account_slot} · moligod.com · 快照时间 {ts}")
 
         deps = (plan or {}).get("departments") or {}
         rows = deps.get(self.current_dep) or []

@@ -7,7 +7,6 @@ import time
 import traceback
 import urllib.request
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -15,10 +14,11 @@ from maa.context import Context
 from maa.custom_action import CustomAction
 from rapidfuzz import fuzz
 
+from agent.accounts import AccountPaths, AccountRunExit
 from agent.craft_service import (
     DEPARTMENTS,
     DEPARTMENT_LABELS,
-    PROJECT_ROOT,
+    USER_CONFIG_PATH,
     best_match_item,
     consume_queue_item,
     get_720p_coords,
@@ -43,11 +43,19 @@ class SecurityVerifyRequiredError(RuntimeError):
     """交易处购买触发账号安全验证（如 G.T.I. SECURITY 扫码解锁），需立即中止本轮避免加重风控。"""
 
 
+class StartLoginRequiredError(RuntimeError):
+    """当前 START 会话需要用户重新扫码登录。"""
+
+
 class BlackSiteFetchProfitsAction(CustomAction):
     """
     MaaFramework CustomAction：联机从 moligod.com 拉取实时特勤处制造快照，
     筛选各制造台每小时利润最高的 Top-N 方案并保存到 config/profit_plan.json。
     """
+
+    def __init__(self, account: AccountPaths | None = None) -> None:
+        super().__init__()
+        self.account = account or AccountPaths()
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         params: dict[str, Any] = {}
@@ -71,15 +79,17 @@ class BlackSiteFetchProfitsAction(CustomAction):
                 top_n=top_n,
                 min_hourly_profit=min_hourly_profit,
                 exclude=exclude,
+                save_path=self.account.profit_plan,
+                exclude_path=self.account.profit_exclude,
             )
             print_profit_plan(plan)
             if sync_user_cfg:
-                sync_plan_to_user_config(plan)
+                sync_plan_to_user_config(plan, self.account.ensure_user_config())
                 print("[ProfitPlan] 已将各部门每小时利润第 1 名同步写入 user_config.yaml")
             return CustomAction.RunResult(success=True)
         except Exception as exc:
             print(f"[ProfitPlan] 联机获取收益方案失败: {exc}")
-            cached = load_cached_profit_plan()
+            cached = load_cached_profit_plan(self.account.profit_plan)
             if cached:
                 print("[ProfitPlan] 将回退使用本地缓存的 config/profit_plan.json")
                 print_profit_plan(cached)
@@ -97,11 +107,14 @@ class BlackSiteCraftOrchestrator(CustomAction):
       2. 联机最高每小时利润模式 (use_profit_plan=True)：自动拉取/读取 moligod 实时 Top-N 方案并支持缺料自动顺延
     """
 
-    def __init__(self) -> None:
+    def __init__(self, account: AccountPaths | None = None) -> None:
         super().__init__()
+        self.account = account or AccountPaths()
         self.static_cfg = load_static_config()
         self.coords = get_720p_coords(self.static_cfg)
         self.last_sleep_request: dict[str, Any] | None = None
+        self.last_cycle_status = AccountRunExit.FAILED
+        self.last_exit_confirmed = False
 
     # ---------- MaaFramework 原子操作封装（全 720p 坐标） ----------
 
@@ -263,7 +276,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         if self._is_locked_by_prerequisite(btn_text, hint_text):
             reason = hint_text or f"按钮显示: {btn_text}"
             print(f"[MaaCraft] ⚠️ 检测到制造门槛，自动标记排除 {target} ({reason})")
-            add_persisted_exclude(target, dep=dep, reason=reason)
+            add_persisted_exclude(target, dep=dep, reason=reason, path=self.account.profit_exclude)
             return False
 
         # 若缺少材料，走新版“一键补齐”清单
@@ -349,7 +362,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 return False
             self._last_confirmed_craft = (dep, state, raw, time.time())
             if consume_config:
-                consume_queue_item(dep)
+                queue_path = self.account.ensure_user_config()
+                if queue_path == USER_CONFIG_PATH:
+                    consume_queue_item(dep)
+                else:
+                    consume_queue_item(dep, queue_path)
             return True
 
         print(f"[MaaCraft] {target} 当前按钮状态无法直接生产 ({btn_text!r})，跳过")
@@ -500,12 +517,14 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         top_n=profit_top_n,
                         min_hourly_profit=profit_min_hourly,
                         exclude=profit_exclude,
+                        save_path=self.account.profit_plan,
+                        exclude_path=self.account.profit_exclude,
                     )
                     print_profit_plan(plan)
                 except Exception as exc:
                     print(f"[MaaCraft] 实时拉取收益失败，尝试读取本地缓存: {exc}")
             if plan is None:
-                plan = load_cached_profit_plan()
+                plan = load_cached_profit_plan(self.account.profit_plan)
                 if plan is not None:
                     print("[MaaCraft] 使用本地缓存收益方案 config/profit_plan.json")
                     print_profit_plan(plan)
@@ -524,7 +543,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
             print("[MaaCraft] 无可用联机收益方案，回退到 user_config.yaml 队列")
 
-        user_cfg = load_user_config()
+        user_cfg = load_user_config(self.account.ensure_user_config())
         wait_list = resolve_wait_list(self.static_cfg, user_cfg)
         result = {dep: [] for dep in DEPARTMENTS}
         for dep, entry in wait_list.items():
@@ -543,6 +562,16 @@ class BlackSiteCraftOrchestrator(CustomAction):
         if reco and reco.hit and reco.best_result is not None:
             return normalize_ocr_text(getattr(reco.best_result, "text", "安全验证"))
         return None
+
+    def _check_game_entry_screen(
+        self, context: Context, image: np.ndarray, *, webhook_url: str, check_start_login: bool
+    ) -> None:
+        sec_hint = self._check_security_verify(context, image)
+        if sec_hint:
+            self._notify_security_verify(sec_hint, webhook_url=webhook_url)
+            raise SecurityVerifyRequiredError(sec_hint)
+        if check_start_login and self._is_start_login_required(context, image):
+            raise StartLoginRequiredError("START 需要登录，请在云游戏窗口扫码")
 
     def _dismiss_popup_confirm(self, context: Context, image: np.ndarray) -> bool:
         """安全点击识别到的通用确认/确定弹窗，先排查安全验证，再显式传入识别 box 并校验点击结果。"""
@@ -564,7 +593,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
     def _notify_security_verify(self, reason: str, webhook_url: str = "") -> None:
         msg = (
-            f"[账号安全验证告警] 交易处购买触发安全验证（{reason}），"
+            f"[账号安全验证告警] 账号 {self.account.slot} 的交易处购买触发安全验证（{reason}），"
             "已立即中止本轮购买避免加重风控，请打开云游戏窗口扫码解锁后再继续。"
         )
         print(f"[MaaCraft] ⚠️ {msg}")
@@ -680,7 +709,10 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
     def _notify_stash_full(self, dep: str, reason: str, webhook_url: str = "") -> None:
         label = DEPARTMENT_LABELS[dep]
-        msg = f"[特勤处满仓告警] {label}({dep}) 产物无法领取（{reason}），已跳过该部门，其余部门继续运行，请上线清理仓库。"
+        msg = (
+            f"[特勤处满仓告警] 账号 {self.account.slot} 的{label}({dep}) 产物无法领取（{reason}），"
+            "已跳过该部门，其余部门继续运行，请上线清理仓库。"
+        )
         print(f"[MaaCraft] ⚠️ {msg}")
 
         # 1. 本地蜂鸣提醒（非阻塞，失败忽略）
@@ -695,7 +727,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         # 2. 落盘告警状态，便于外部监控/UI读取
         try:
-            alert_path = PROJECT_ROOT / "config" / "stash_alert.json"
+            alert_path = self.account.stash_alert
             existing: dict[str, Any] = {}
             if alert_path.is_file():
                 try:
@@ -750,7 +782,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 print(f"[MaaCraft] 发送满仓 Webhook 失败（忽略）: {exc}")
 
     def _clear_stash_alert_if_resolved(self, dep: str) -> None:
-        alert_path = PROJECT_ROOT / "config" / "stash_alert.json"
+        alert_path = self.account.stash_alert
         if not alert_path.is_file():
             return
         try:
@@ -849,7 +881,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     "note": "制造中",
                 }
         try:
-            path = PROJECT_ROOT / "config" / "bench_state.json"
+            path = self.account.bench_state
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             tmp_path.write_text(
@@ -878,7 +910,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         profit_min_hourly = float(params.get("profit_min_hourly", 0.0))
         profit_exclude = list(params.get("profit_exclude", list(DEFAULT_EXCLUDE_NAMES)))
 
-        user_cfg = load_user_config()
+        user_cfg = load_user_config(self.account.ensure_user_config())
         webhook_url = str(params.get("notify_webhook_url") or user_cfg.get("notify_webhook_url") or "").strip()
 
         candidates_map, consume_config = self._resolve_department_candidates(
@@ -892,16 +924,22 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         img = self._grab_image(context)
         if not self._is_on_craft_page(context, img):
-            sec_hint = self._check_security_verify(context, img)
-            if sec_hint:
-                self._notify_security_verify(sec_hint, webhook_url=webhook_url)
-                raise SecurityVerifyRequiredError(sec_hint)
+            finish_and_close = bool(params.get("finish_and_close", False))
+            self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=finish_and_close)
             if dry_run:
                 raise RuntimeError("当前不在特勤处制造主页面（dry_run 模式不自动跳转）")
             print("[MaaCraft] 当前不在特勤处制造主页面，尝试自动进入...")
-            context.run_task("EnterBlackSiteEntry")
+            if finish_and_close:
+                context.run_task(
+                    "EnterBlackSiteEntry",
+                    pipeline_override={"CloudStartLoginRequired": {"action": "DoNothing"}},
+                )
+            else:
+                context.run_task("EnterBlackSiteEntry")
             img = self._grab_image(context)
             if not self._is_on_craft_page(context, img):
+                if finish_and_close:
+                    self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=True)
                 raise RuntimeError("无法进入特勤处制造主页面，请检查游戏画面")
 
         status = self._scan_all_departments(context, img)
@@ -947,6 +985,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             dash_img = self._ensure_back_on_craft_page(context)
             if not self._is_on_craft_page(context, dash_img):
                 print(f"[MaaCraft] ⚠️ 无法回到特勤处主界面，中止 {DEPARTMENT_LABELS[dep]} 处理")
+                failed_deps.add(dep)
                 break
 
             if state == -1:
@@ -1088,18 +1127,64 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 return True
         return False
 
-    def _exit_cloud_game_for_wait(self, context: Context) -> bool:
-        """在长时间等待前安全退出 START 云游戏（Shift+Tab → 退出游戏 → 确认），返回是否成功退回主页。"""
+    def _is_start_login_required(self, context: Context, image: np.ndarray) -> bool:
+        reco = context.run_recognition("CloudLoginScreenConfirmed", image)
+        return bool(reco and reco.hit)
+
+    def _exit_cloud_game_for_wait(self, context: Context, image: np.ndarray | None = None) -> bool:
+        """通过 START 菜单安全退游，并确认已经回到云游戏网页。"""
         try:
-            img = self._grab_image(context)
+            img = self._grab_image(context) if image is None else image
             if self._is_cloud_exited(context, img):
                 return True
             context.run_task("ExitCloudGameEntry")
             after_img = self._grab_image(context)
             return self._is_cloud_exited(context, after_img)
         except Exception as exc:
-            print(f"[MaaCraft] ⚠️ 尝试退出云游戏时出现异常（将回退为在线保活等待）: {exc}")
+            print(f"[MaaCraft] ⚠️ 尝试退出云游戏时出现异常: {exc}")
             return False
+
+    def _run_rotation_step(
+        self, context: Context, params: dict[str, Any], cycle_idx: int, *, close_only: bool
+    ) -> CustomAction.RunResult:
+        if context.tasker.stopping:
+            return CustomAction.RunResult(success=False)
+
+        self.last_cycle_status = AccountRunExit.FINISHED
+        try:
+            if not close_only:
+                _, stash_full, failed = self._run_one_cycle(context, params, cycle_idx)
+                if stash_full or failed:
+                    self.last_cycle_status = AccountRunExit.PARTIAL
+        except StartLoginRequiredError as exc:
+            print(f"[MaaCraft] {exc}")
+            self.last_cycle_status = AccountRunExit.NEEDS_LOGIN
+            self.last_exit_confirmed = True
+            return CustomAction.RunResult(success=False)
+        except SecurityVerifyRequiredError as exc:
+            print(f"[MaaCraft] 账号需要手动完成交易安全验证: {exc}")
+            self.last_cycle_status = AccountRunExit.NEEDS_SECURITY_VERIFICATION
+        except Exception as exc:
+            print(f"[MaaCraft] 本轮执行失败: {exc}")
+            self.last_cycle_status = AccountRunExit.FAILED
+
+        if context.tasker.stopping:
+            return CustomAction.RunResult(success=False)
+
+        img = self._grab_image(context)
+        if self._check_security_verify(context, img):
+            self.last_cycle_status = AccountRunExit.NEEDS_SECURITY_VERIFICATION
+        elif self._is_start_login_required(context, img):
+            if self.last_cycle_status != AccountRunExit.NEEDS_SECURITY_VERIFICATION:
+                self.last_cycle_status = AccountRunExit.NEEDS_LOGIN
+            self.last_exit_confirmed = True
+        if not self.last_exit_confirmed:
+            self.last_exit_confirmed = self._exit_cloud_game_for_wait(context, img)
+
+        return CustomAction.RunResult(
+            success=self.last_exit_confirmed
+            and self.last_cycle_status in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL)
+        )
 
     def _sleep_while_exited(self, context: Context, total_sec: int, lead_sec: int) -> None:
         wake_at = datetime.now() + timedelta(seconds=total_sec)
@@ -1146,13 +1231,21 @@ class BlackSiteCraftOrchestrator(CustomAction):
         runner_handles_shell_sleep = bool(params.get("runner_handles_shell_sleep", False))
 
         self.last_sleep_request = None
+        self.last_cycle_status = AccountRunExit.FAILED
+        self.last_exit_confirmed = False
         cycle_idx = int(params.get("cycle_idx", 0))
+        close_only = bool(params.get("close_existing_shell", False))
+        if close_only or params.get("finish_and_close", False):
+            if loop or dry_run:
+                print("[MaaCraft] 账号轮换需要使用单次正式任务")
+                return CustomAction.RunResult(success=False)
+            return self._run_rotation_step(context, params, cycle_idx, close_only=close_only)
         while not context.tasker.stopping:
             try:
                 remain_times, stash_full_deps, failed_deps = self._run_one_cycle(context, params, cycle_idx)
             except SecurityVerifyRequiredError as exc:
                 # 账号触发交易安全验证/冻结时绝不继续重连撞墙，若开启了省时长退出则先退游释放时长再安全停止
-                user_cfg = load_user_config()
+                user_cfg = load_user_config(self.account.ensure_user_config())
                 auto_exit_cloud = self._resolve_bool_setting(params, user_cfg, "auto_exit_cloud_on_wait", True)
                 if loop and auto_exit_cloud and not context.tasker.stopping:
                     print("[MaaCraft] 正在安全退出云游戏以节省时长，等待人工扫码解锁...")
@@ -1181,7 +1274,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 return CustomAction.RunResult(success=True)
 
             # 每轮实时重读 user_config，支持运行中在 GUI 设置页动态切换
-            user_cfg = load_user_config()
+            user_cfg = load_user_config(self.account.ensure_user_config())
             stash_full_retry = int(
                 params.get("stash_full_retry_interval")
                 or user_cfg.get("stash_full_retry_interval")

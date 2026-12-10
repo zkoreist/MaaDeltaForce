@@ -17,8 +17,9 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 from maa.toolkit import Toolkit
 
+from agent.accounts import AccountPaths, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS
 from cdp_controller import CdpCloudController
-from maa_runner import find_target_hwnd
+from maa_runner import CLOUD_SHELL_CLASS_REGEX, cloud_shell_window_regex, find_target_hwnd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -35,11 +36,20 @@ def main() -> int:
     parser.add_argument("tag", nargs="?", default="screen", help="截图命名前缀（如 mode_select / lobby / popup）")
     parser.add_argument("--env", choices=["prod", "dev"], default="prod", help="环境：prod 默认 Win32，dev 默认 CDP 9229")
     parser.add_argument("--controller", choices=["cloud", "cdp", "native"], default=None, help="覆盖控制器类型")
+    parser.add_argument(
+        "--account-slot", type=int, choices=range(1, MAX_ACCOUNT_SLOTS + 1), default=DEFAULT_ACCOUNT_SLOT,
+        help="生产环境 START 账号槽位（默认: 1）",
+    )
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
     parser.add_argument("--no-ocr", action="store_true", help="仅截图，不运行全屏 OCR 扫描")
     args = parser.parse_args()
+    ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
+    if args.account_slot != DEFAULT_ACCOUNT_SLOT and (args.env != "prod" or ctrl_mode != "cloud"):
+        parser.error("额外账号槽位需要 prod 环境的 Win32 云游戏控制器")
 
-    captures_dir = PROJECT_ROOT / "captures" / ("dev" if args.env == "dev" else "")
+    captures_dir = AccountPaths(args.account_slot).captures_dir
+    if args.env == "dev":
+        captures_dir /= "dev"
     captures_dir.mkdir(parents=True, exist_ok=True)
     log_dir = PROJECT_ROOT / "debug" / args.env
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -47,13 +57,12 @@ def main() -> int:
     Toolkit.init_option(str(PROJECT_ROOT))
     Tasker.set_log_dir(str(log_dir))
 
-    ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
     if ctrl_mode == "cdp":
         print(f"[Capture][{args.env.upper()}] 通过 CDP 连接 127.0.0.1:{args.cdp_port}")
         ctrl = CdpCloudController(host="127.0.0.1", port=args.cdp_port)
     elif ctrl_mode == "cloud":
-        win_regex = r"^DeltaForce CloudShell \[DEV\]$" if args.env == "dev" else r"^DeltaForce CloudShell$"
-        hwnd, cls, title = find_target_hwnd(r"^MaaEnd\.CloudShell$", win_regex)
+        win_regex = cloud_shell_window_regex(args.env, args.account_slot)
+        hwnd, cls, title = find_target_hwnd(CLOUD_SHELL_CLASS_REGEX, win_regex)
         print(f"[Capture][{args.env.upper()}] 已匹配窗口: HWND={hwnd}, class={cls!r}, title={title!r}")
         ctrl = Win32Controller(
             hWnd=hwnd,

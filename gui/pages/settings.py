@@ -282,10 +282,25 @@ class SettingsPage(ScrollArea):
         self.state.update_check_finished.connect(self._on_update_check_done)
         self.state.update_check_failed.connect(self._on_update_check_done)
         self.state.settings_updated.connect(self._sync_close_action_combo)
+        self.state.account_about_to_change.connect(self._flush_pending_account_settings)
+        self.state.account_changed.connect(lambda _: self._load_values())
+        self.state.task_state_changed.connect(self._update_task_controls)
 
         self.btn_open_root.clicked.connect(lambda: os.startfile(str(PROJECT_ROOT)))
         self.btn_open_caps.clicked.connect(self._open_captures_dir)
         self.btn_replay_guide.clicked.connect(self.replay_onboarding_requested.emit)
+
+    def _flush_pending_account_settings(self) -> None:
+        if self._user_cfg_timer.isActive():
+            self._flush_user_config()
+
+    def _update_task_controls(self, running: bool, _label: str) -> None:
+        self.combo_ctrl.setEnabled(not running)
+        self.spin_cdp.setEnabled(not running)
+        if running and self.state.rotation_running:
+            self._flush_pending_account_settings()
+        for widget in (self.sw_auto_exit, self.spin_keepalive, self.spin_retry, self.edit_webhook):
+            widget.setEnabled(not self.state.rotation_running)
 
     def _mark_saved(self) -> None:
         self.autosave_hint.setText("✓ 已自动保存")
@@ -394,6 +409,6 @@ class SettingsPage(ScrollArea):
 
     def _open_captures_dir(self) -> None:
         env = str(self.state.gui_settings.get("env", "prod"))
-        target = PROJECT_ROOT / "captures" / ("dev" if env == "dev" else "")
+        target = self.state.account.captures_dir / ("dev" if env == "dev" else "")
         target.mkdir(parents=True, exist_ok=True)
         os.startfile(str(target))

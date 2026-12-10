@@ -26,6 +26,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     ScrollArea,
+    SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
     TextEdit,
@@ -33,6 +34,7 @@ from qfluentwidgets import (
     TransparentToolButton,
 )
 
+from agent.accounts import MAX_ACCOUNT_SLOTS
 from agent.craft_service import DEPARTMENTS, DEPARTMENT_LABELS
 from gui.log_formatter import LogEntry, render_log_html
 from gui.state import AppState, BenchState, PREVIEW_REFRESH_PRESETS, normalize_preview_interval_ms
@@ -236,6 +238,39 @@ class DashboardPage(ScrollArea):
         hero_layout.addLayout(btn_row)
         layout.addWidget(self.hero_card)
 
+        self.account_card = CardWidget(container)
+        account_layout = QVBoxLayout(self.account_card)
+        account_layout.setContentsMargins(16, 8, 16, 8)
+        account_layout.setSpacing(6)
+        account_row = QHBoxLayout()
+        account_row.addWidget(StrongBodyLabel("QQ 账号", self.account_card))
+        account_row.addSpacing(8)
+        account_row.addWidget(CaptionLabel("启用数量", self.account_card))
+        self.spin_account_count = SpinBox(self.account_card)
+        self.spin_account_count.setRange(1, MAX_ACCOUNT_SLOTS)
+        self.spin_account_count.setFixedWidth(84)
+        account_row.addWidget(self.spin_account_count)
+        account_row.addWidget(CaptionLabel("当前账号", self.account_card))
+        self.combo_account = ComboBox(self.account_card)
+        self.combo_account.setMinimumWidth(100)
+        account_row.addWidget(self.combo_account)
+        self.btn_rotate = PushButton(FluentIcon.SYNC, "轮换收菜", self.account_card)
+        self.btn_rotate.setToolTip("从账号 1 开始，每个启用的账号收菜并制造一次")
+        account_row.addWidget(self.btn_rotate)
+        account_row.addStretch(1)
+        account_layout.addLayout(account_row)
+        self.account_hint = CaptionLabel(
+            "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。",
+            self.account_card,
+        )
+        self.account_hint.setWordWrap(True)
+        account_layout.addWidget(self.account_hint)
+        self.rotation_result = CaptionLabel(self.state.rotation_summary, self.account_card)
+        self.rotation_result.setWordWrap(True)
+        self.rotation_result.setVisible(bool(self.state.rotation_summary))
+        account_layout.addWidget(self.rotation_result)
+        layout.addWidget(self.account_card)
+
         # 2. Stash Full Warning Banner (hidden when no alert)
         self.alert_card = CardWidget(container)
         self.alert_card.setVisible(False)
@@ -392,6 +427,9 @@ class DashboardPage(ScrollArea):
         self.btn_once.clicked.connect(self._on_start_once)
         self.btn_dry.clicked.connect(self._on_start_dry)
         self.btn_stop.clicked.connect(self.state.stop_maa_task)
+        self.spin_account_count.valueChanged.connect(self.state.set_qq_account_count)
+        self.combo_account.currentIndexChanged.connect(self._on_account_changed)
+        self.btn_rotate.clicked.connect(self._on_start_rotation)
         self.btn_shell.clicked.connect(lambda: self.state.launch_cloud_shell())
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
         self.btn_exit_cloud.clicked.connect(lambda: self.state.start_maa_task("ExitCloudGameEntry", "退出云游戏"))
@@ -413,12 +451,14 @@ class DashboardPage(ScrollArea):
         self.state.screenshot_image_updated.connect(self._update_preview_image)
         self.state.log_entry_received.connect(self._append_mini_log)
         self.state.settings_updated.connect(lambda _: self._sync_controls_from_settings())
+        self.state.rotation_summary_changed.connect(self._show_rotation_result)
 
     def refresh_theme(self) -> None:
         pal = surface_palette()
         self.hero_sub.setStyleSheet(f"color: {pal['muted']};")
         self.snapshot_hint.setStyleSheet(f"color: {pal['muted']};")
         self.preview_meta.setStyleSheet(f"color: {pal['muted']};")
+        self.account_hint.setStyleSheet(f"color: {pal['muted']};")
         self.preview_label.setStyleSheet(
             f"background-color: {pal['subtle_bg']};"
             f"border: 1px solid {pal['subtle_border']};"
@@ -438,6 +478,18 @@ class DashboardPage(ScrollArea):
     def _sync_controls_from_settings(self) -> None:
         env = str(self.state.gui_settings.get("env", "prod"))
         mode = str(self.state.gui_settings.get("plan_mode", "profit"))
+        count = self.state.qq_account_count
+        self.account_card.setVisible(self.state.qq_slots_supported)
+        self.spin_account_count.blockSignals(True)
+        self.spin_account_count.setValue(count)
+        self.spin_account_count.blockSignals(False)
+        self.combo_account.blockSignals(True)
+        if self.combo_account.count() != count:
+            self.combo_account.clear()
+            self.combo_account.addItems([f"账号 {slot}" for slot in range(1, count + 1)])
+        self.combo_account.setCurrentIndex(self.state.account_slot - 1)
+        self.combo_account.blockSignals(False)
+        self.btn_rotate.setEnabled(count > 1 and not self.state.is_running)
 
         self.combo_env.blockSignals(True)
         self.combo_env.setCurrentIndex(1 if env == "dev" else 0)
@@ -482,6 +534,14 @@ class DashboardPage(ScrollArea):
     def _on_env_changed(self, idx: int) -> None:
         self.state.save_gui_settings({"env": "dev" if idx == 1 else "prod"})
 
+    def _on_account_changed(self, idx: int) -> None:
+        if idx >= 0:
+            self.state.select_qq_account(idx + 1)
+
+    def _show_rotation_result(self, summary: str) -> None:
+        self.rotation_result.setText(summary)
+        self.rotation_result.setVisible(bool(summary))
+
     def _on_mode_changed(self, idx: int) -> None:
         self.state.save_gui_settings({"plan_mode": "profit" if idx == 0 else "queue"})
 
@@ -509,6 +569,14 @@ class DashboardPage(ScrollArea):
         label = "单次联机收菜与制造" if is_profit else "单次静态队列制造"
         self.state.start_maa_task(task, label)
 
+    def _on_start_rotation(self) -> None:
+        task = (
+            "BlackSiteProfitCraftEntry"
+            if self.state.gui_settings.get("plan_mode", "profit") == "profit"
+            else "BlackSiteAutoCraftEntry"
+        )
+        self.state.start_qq_rotation(task)
+
     def _on_start_dry(self) -> None:
         is_profit = self.state.gui_settings.get("plan_mode", "profit") == "profit"
         task = "BlackSiteProfitCraftEntry" if is_profit else "BlackSiteAutoCraftEntry"
@@ -521,7 +589,12 @@ class DashboardPage(ScrollArea):
         self.btn_dry.setEnabled(not running)
         self.btn_enter.setEnabled(not running)
         self.btn_exit_cloud.setEnabled(not running)
-        self.btn_stop.setEnabled(running)
+        self.btn_stop.setEnabled(running and self.state.can_stop_task)
+        self.btn_shell.setEnabled(not running)
+        self.combo_env.setEnabled(not running)
+        self.combo_account.setEnabled(not running)
+        self.spin_account_count.setEnabled(not running)
+        self.btn_rotate.setEnabled(not running and self.state.qq_account_count > 1)
 
         if running:
             self.run_badge.setText(f"● 运行中 · {label}")
@@ -575,6 +648,13 @@ class DashboardPage(ScrollArea):
         self.preview_meta.setText(timestamp_text)
 
     def _update_preview(self, image_path: str) -> None:
+        if not image_path:
+            self._last_pixmap_path = ""
+            self._last_pixmap = None
+            self.preview_label.clear()
+            self.preview_label.setText("暂无实时画面")
+            self.preview_meta.setText("暂无截图")
+            return
         p = Path(image_path)
         if not p.is_file():
             return
@@ -595,12 +675,15 @@ class DashboardPage(ScrollArea):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if self._last_pixmap is not None:
-            QTimer.singleShot(50, lambda: self._render_pixmap(self._last_pixmap, self.preview_meta.text()))
+            QTimer.singleShot(50, self._refresh_preview_size)
         elif self._last_pixmap_path:
             QTimer.singleShot(50, lambda: self._update_preview(self._last_pixmap_path))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._refresh_preview_size()
+
+    def _refresh_preview_size(self) -> None:
         if self._last_pixmap is not None:
             self._render_pixmap(self._last_pixmap, self.preview_meta.text())
         elif self._last_pixmap_path:

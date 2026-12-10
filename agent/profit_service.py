@@ -77,12 +77,13 @@ def fetch_best_hourly_plan(
     exclude: list[str] | tuple[str, ...] | None = None,
     timeout: float = 15.0,
     save_path: Path = PROFIT_PLAN_PATH,
+    exclude_path: Path = PROFIT_EXCLUDE_PATH,
 ) -> dict[str, Any]:
     """
     联机拉取 moligod.com 特勤处制造快照，按每小时利润排序，
     返回每个部门（tech / work / medical / armor）的 Top N 候选制造方案并持久化到 JSON。
     """
-    persisted_excludes = load_persisted_excludes()
+    persisted_excludes = load_persisted_excludes(exclude_path)
     combined_excludes = list(DEFAULT_EXCLUDE_NAMES if exclude is None else exclude) + list(persisted_excludes.keys())
     exclude_set = {
         clean_recipe_name(x).lower()

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,18 +20,17 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QTim
 from PySide6.QtGui import QImage
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
+from yaml import YAMLError
 
+from agent.accounts import AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS
 from agent.craft_service import (
     DEPARTMENTS,
     DEPARTMENT_LABELS,
     PROJECT_ROOT,
-    USER_CONFIG_PATH,
     load_static_config,
     load_user_config,
 )
 from agent.profit_service import (
-    PROFIT_EXCLUDE_PATH,
-    PROFIT_PLAN_PATH,
     add_persisted_exclude,
     fetch_best_hourly_plan,
     load_cached_profit_plan,
@@ -40,14 +41,13 @@ from agent.updater import UpdateInfo, check_for_updates, get_current_version
 from gui.log_formatter import LogEntry, format_log_entry
 from launch_cloud_shell import (
     WEBVIEW2_DOWNLOAD_URL,
+    cloud_shell_window_title,
     detect_dead_local_system_proxy,
     is_webview2_installed,
 )
 
 
 GUI_SETTINGS_PATH = PROJECT_ROOT / "config" / "gui_settings.json"
-STASH_ALERT_PATH = PROJECT_ROOT / "config" / "stash_alert.json"
-BENCH_STATE_PATH = PROJECT_ROOT / "config" / "bench_state.json"
 RELEASE_MODE_PATH = PROJECT_ROOT / "config" / "release_mode.json"
 GUI_SESSION_LOG_PATH = PROJECT_ROOT / "debug" / "gui_session.log"
 _GUI_SESSION_ROTATE_BYTES = 2 * 1024 * 1024
@@ -105,7 +105,28 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "update_mirror_mode": "auto",  # auto | direct | custom
     "update_mirror_url": "",
     "onboarding_completed": False,
+    "qq_account_count": 1,
+    "qq_account_slot": DEFAULT_ACCOUNT_SLOT,
 }
+
+ACCOUNT_RUN_LABELS = {
+    AccountRunExit.FINISHED: "完成",
+    AccountRunExit.PARTIAL: "部分完成（查看日志）",
+    AccountRunExit.NEEDS_LOGIN: "待重新登录",
+    AccountRunExit.NEEDS_SECURITY_VERIFICATION: "待安全验证",
+    AccountRunExit.FAILED: "任务失败",
+    AccountRunExit.UNSAFE_TO_SWITCH: "未确认退游或关闭窗口",
+}
+
+
+@dataclass(frozen=True)
+class RunnerTask:
+    slot: int
+    name: str
+    label: str
+    dry_run: bool = False
+    close_shell: bool = False
+    rotation: bool = False
 
 
 @dataclass
@@ -124,9 +145,10 @@ class CloudShellLaunchWorker(QThread):
     succeeded = Signal(int, str)  # hwnd, warning_msg
     failed = Signal(str)
 
-    def __init__(self, env_name: str, parent: QObject | None = None) -> None:
+    def __init__(self, env_name: str, account: AccountPaths, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.env_name = env_name
+        self.account = account
 
     def run(self) -> None:
         if not is_webview2_installed():
@@ -144,7 +166,7 @@ class CloudShellLaunchWorker(QThread):
         )
 
         # 若目标窗口已存在，直接复用并置前
-        existing_hwnd = _find_preview_hwnd(self.env_name, "cloud")
+        existing_hwnd = _find_preview_hwnd(self.env_name, "cloud", self.account.slot)
         if existing_hwnd:
             try:
                 user32 = ctypes.windll.user32
@@ -157,6 +179,8 @@ class CloudShellLaunchWorker(QThread):
             return
 
         cmd = [_resolve_python_exe(), "-X", "utf8", str(PROJECT_ROOT / "launch_cloud_shell.py"), "--env", self.env_name]
+        if self.account.slot != DEFAULT_ACCOUNT_SLOT:
+            cmd.extend(["--account-slot", str(self.account.slot)])
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -172,7 +196,7 @@ class CloudShellLaunchWorker(QThread):
 
         deadline = time.time() + 10.0
         while time.time() < deadline:
-            hwnd = _find_preview_hwnd(self.env_name, "cloud")
+            hwnd = _find_preview_hwnd(self.env_name, "cloud", self.account.slot)
             if hwnd:
                 self.succeeded.emit(hwnd, warn_msg)
                 return
@@ -199,14 +223,20 @@ class ProfitFetchWorker(QThread):
     finished_plan = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, level: str = "all", top_n: int = 15, parent: QObject | None = None) -> None:
+    def __init__(self, account: AccountPaths, level: str, top_n: int, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.level = level
         self.top_n = top_n
+        self.account = account
 
     def run(self) -> None:
         try:
-            plan = fetch_best_hourly_plan(level=self.level, top_n=self.top_n)
+            plan = fetch_best_hourly_plan(
+                level=self.level,
+                top_n=self.top_n,
+                save_path=self.account.profit_plan,
+                exclude_path=self.account.profit_exclude,
+            )
             self.finished_plan.emit(plan)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -264,7 +294,7 @@ class _BITMAPINFO(ctypes.Structure):
     ]
 
 
-def _find_preview_hwnd(env_name: str, controller: str) -> int:
+def _find_preview_hwnd(env_name: str, controller: str, slot: int = DEFAULT_ACCOUNT_SLOT) -> int:
     """使用 Win32 EnumWindows 极速定位当前目标云游戏/本地客户端窗口句柄。"""
     user32 = ctypes.windll.user32
     if controller == "native":
@@ -272,7 +302,8 @@ def _find_preview_hwnd(env_name: str, controller: str) -> int:
         title_pat = re.compile(r"三角洲行动")
     else:
         cls_pat = re.compile(r"^MaaEnd\.CloudShell$")
-        title_pat = re.compile(r"^DeltaForce CloudShell \[DEV\]$" if env_name == "dev" else r"^DeltaForce CloudShell$")
+        title = cloud_shell_window_title(env_name, slot)
+        title_pat = re.compile(f"^{re.escape(title)}$")
 
     found = 0
     enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -366,14 +397,15 @@ class FastPreviewWorker(QThread):
     frame_ready = Signal(object)  # QImage
     failed = Signal(str)
 
-    def __init__(self, env_name: str, controller: str, parent: QObject | None = None) -> None:
+    def __init__(self, env_name: str, controller: str, account: AccountPaths, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.env_name = env_name
         self.controller = controller
+        self.account = account
 
     def run(self) -> None:
         try:
-            hwnd = _find_preview_hwnd(self.env_name, self.controller)
+            hwnd = _find_preview_hwnd(self.env_name, self.controller, self.account.slot)
             if not hwnd:
                 self.failed.emit("未检测到目标窗口")
                 return
@@ -390,11 +422,12 @@ class CaptureWorker(QThread):
     captured = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, env_name: str, controller: str, cdp_port: int, parent: QObject | None = None) -> None:
+    def __init__(self, env_name: str, controller: str, cdp_port: int, account: AccountPaths, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.env_name = env_name
         self.controller = controller
         self.cdp_port = cdp_port
+        self.account = account
 
     def run(self) -> None:
         try:
@@ -412,6 +445,8 @@ class CaptureWorker(QThread):
                 cmd.extend(["--controller", self.controller])
             if self.cdp_port:
                 cmd.extend(["--cdp-port", str(self.cdp_port)])
+            if self.account.slot != DEFAULT_ACCOUNT_SLOT:
+                cmd.extend(["--account-slot", str(self.account.slot)])
             proc = subprocess.run(
                 cmd,
                 cwd=str(PROJECT_ROOT),
@@ -434,9 +469,8 @@ class CaptureWorker(QThread):
             self.failed.emit(str(exc))
 
     def _latest_path(self) -> Path:
-        if self.env_name == "dev":
-            return PROJECT_ROOT / "captures" / "dev" / "latest.png"
-        return PROJECT_ROOT / "captures" / "latest.png"
+        capture_dir = self.account.captures_dir
+        return (capture_dir / "dev" if self.env_name == "dev" else capture_dir) / "latest.png"
 
 
 class WebhookTestWorker(QThread):
@@ -515,6 +549,10 @@ class AppState(QObject):
     screenshot_updated = Signal(str)
     screenshot_image_updated = Signal(object)  # QImage (实时内存预览帧，零写盘)
     settings_updated = Signal(dict)
+    account_about_to_change = Signal()
+    account_changed = Signal(int)
+    queue_updated = Signal()
+    rotation_summary_changed = Signal(str)
     toast_requested = Signal(str, str, str)  # level(info|success|warning|error), title, content
     update_check_finished = Signal(object, bool)  # UpdateInfo, manual
     update_check_failed = Signal(str, bool)  # err, manual
@@ -527,12 +565,19 @@ class AppState(QObject):
         self._update_checking: bool = False
         self.static_cfg = load_static_config()
         self.gui_settings = self._load_gui_settings()
-        self.profit_plan: dict[str, Any] = load_cached_profit_plan() or {}
-        self.excludes: dict[str, dict[str, Any]] = load_persisted_excludes()
+        self.profit_plan: dict[str, Any] = load_cached_profit_plan(self.account.profit_plan) or {}
+        self.excludes: dict[str, dict[str, Any]] = load_persisted_excludes(self.account.profit_exclude)
         self.stash_alert: dict[str, Any] = self._load_stash_alert()
         self.benches: dict[str, BenchState] = {dep: BenchState(dep=dep) for dep in DEPARTMENTS}
 
         self._runner_proc: QProcess | None = None
+        self._runner_task: RunnerTask | None = None
+        self._pending_tasks: deque[RunnerTask] = deque()
+        self._after_tasks: Callable[[], None] | None = None
+        self._batch_results: dict[int, AccountRunExit] | None = None
+        self._stop_requested = False
+        self._shell_launching = False
+        self.rotation_summary = ""
         self._current_task_label: str = ""
         self._stdout_buf: bytes = b""
         self._last_capture_mtime: float = 0.0
@@ -565,6 +610,59 @@ class AppState(QObject):
 
     # ---------- 设置与配置读写 ----------
 
+    @staticmethod
+    def _qq_slots_supported(settings: dict[str, Any]) -> bool:
+        return settings.get("env") == "prod" and settings.get("controller") in ("auto", "cloud")
+
+    @staticmethod
+    def _qq_count(settings: dict[str, Any]) -> int:
+        count = settings.get("qq_account_count")
+        return count if type(count) is int and 1 <= count <= MAX_ACCOUNT_SLOTS else 1
+
+    @classmethod
+    def _selected_slot(cls, settings: dict[str, Any]) -> int:
+        slot = settings.get("qq_account_slot")
+        if cls._qq_slots_supported(settings) and type(slot) is int and 1 <= slot <= cls._qq_count(settings):
+            return slot
+        return DEFAULT_ACCOUNT_SLOT
+
+    @property
+    def qq_slots_supported(self) -> bool:
+        return self._qq_slots_supported(self.gui_settings)
+
+    @property
+    def qq_account_count(self) -> int:
+        return self._qq_count(self.gui_settings)
+
+    @property
+    def rotation_running(self) -> bool:
+        return self._batch_results is not None
+
+    @property
+    def account_slot(self) -> int:
+        return self._selected_slot(self.gui_settings)
+
+    @property
+    def account(self) -> AccountPaths:
+        return AccountPaths(self.account_slot)
+
+    def set_qq_account_count(self, count: int) -> None:
+        if not self.is_running and self.qq_slots_supported:
+            self.save_gui_settings({
+                "qq_account_count": count,
+                "qq_account_slot": min(self.account_slot, count),
+            })
+
+    def select_qq_account(self, slot: int) -> None:
+        if not self.is_running and self.qq_slots_supported and 1 <= slot <= self.qq_account_count:
+            try:
+                AccountPaths(slot).ensure_user_config()
+            except OSError as exc:
+                self.toast_requested.emit("error", "无法读取账号配置", str(exc))
+                self.settings_updated.emit(dict(self.gui_settings))
+                return
+            self.save_gui_settings({"qq_account_slot": slot})
+
     def _load_gui_settings(self) -> dict[str, Any]:
         merged = dict(DEFAULT_GUI_SETTINGS)
         if GUI_SETTINGS_PATH.is_file():
@@ -582,42 +680,61 @@ class AppState(QObject):
         return merged
 
     def save_gui_settings(self, updates: dict[str, Any]) -> None:
-        self.gui_settings.update(updates)
+        settings = {**self.gui_settings, **updates}
         if self.is_release_mode:
-            self.gui_settings["env"] = "prod"
-            self.gui_settings["save_draw"] = False
-            if self.gui_settings.get("controller") == "cdp":
-                self.gui_settings["controller"] = "auto"
+            settings["env"] = "prod"
+            settings["save_draw"] = False
+            if settings.get("controller") == "cdp":
+                settings["controller"] = "auto"
+        new_slot = self._selected_slot(settings)
+        account_changed = new_slot != self.account_slot
+        if account_changed:
+            self.account_about_to_change.emit()
+        self.gui_settings = settings
         GUI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         GUI_SETTINGS_PATH.write_text(
             json.dumps(self.gui_settings, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        self.settings_updated.emit(dict(self.gui_settings))
+        if account_changed:
+            self.benches = {dep: BenchState(dep=dep) for dep in DEPARTMENTS}
+            self._last_capture_mtime = 0.0
+            self._last_alert_mtime = 0.0
+            self._last_bench_mtime = 0.0
+            self.screenshot_updated.emit("")
+            self._refresh_account_snapshot()
+            self.account_changed.emit(new_slot)
+        else:
+            self._poll_files(force=True)
         self._sync_preview_timer()
-        self._poll_files(force=True)
+        self.settings_updated.emit(dict(self.gui_settings))
 
     def get_user_config(self) -> dict[str, Any]:
-        return load_user_config()
+        return load_user_config(self.account.ensure_user_config())
 
     def save_user_config_fields(self, updates: dict[str, Any]) -> None:
+        path = self.account.ensure_user_config()
         ryaml = YAML()
         ryaml.indent(mapping=2, sequence=4, offset=2)
         ryaml.preserve_quotes = True
         ryaml.width = 120
-        with USER_CONFIG_PATH.open("r", encoding="utf-8") as f:
+        with path.open("r", encoding="utf-8") as f:
             ucfg = ryaml.load(f) or {}
         for k, v in updates.items():
             ucfg[k] = v
-        with USER_CONFIG_PATH.open("w", encoding="utf-8") as f:
+        with path.open("w", encoding="utf-8") as f:
             ryaml.dump(ucfg, f)
 
     def save_department_queue(self, dep: str, entries: list[tuple[str, int]]) -> None:
+        if self.is_running:
+            self.toast_requested.emit("warning", "任务正在运行", "任务结束后再保存制造队列")
+            return
+        path = self.account.ensure_user_config()
         ryaml = YAML()
         ryaml.indent(mapping=2, sequence=4, offset=2)
         ryaml.preserve_quotes = True
         ryaml.width = 120
-        with USER_CONFIG_PATH.open("r", encoding="utf-8") as f:
+        with path.open("r", encoding="utf-8") as f:
             ucfg = ryaml.load(f) or {}
         if not entries:
             ucfg[dep] = None
@@ -628,20 +745,23 @@ class AppState(QObject):
                 row.fa.set_flow_style()
                 seq.append(row)
             ucfg[dep] = seq
-        with USER_CONFIG_PATH.open("w", encoding="utf-8") as f:
+        with path.open("w", encoding="utf-8") as f:
             ryaml.dump(ucfg, f)
-        self.toast_requested.emit("success", "队列已保存", f"{DEPARTMENT_LABELS[dep]} 静态制造队列已写入 user_config.yaml")
+        self.toast_requested.emit("success", "队列已保存", f"账号 {self.account_slot} 的{DEPARTMENT_LABELS[dep]}队列已更新")
 
     # ---------- 收益与排除管理 ----------
 
     def refresh_profit_plan(self, level: str | None = None, top_n: int = 15) -> None:
         lvl = level or str(self.gui_settings.get("profit_level", "all"))
-        worker = ProfitFetchWorker(level=lvl, top_n=top_n, parent=self)
+        account = self.account
+        worker = ProfitFetchWorker(account, level=lvl, top_n=top_n, parent=self)
         self._track_worker(worker)
 
         def on_ok(plan: dict[str, Any]) -> None:
+            if self.account_slot != account.slot:
+                return
             self.profit_plan = plan
-            self.excludes = load_persisted_excludes()
+            self.excludes = load_persisted_excludes(account.profit_exclude)
             self.profit_plan_updated.emit(plan)
             self.excludes_updated.emit(self.excludes)
             self.benches_updated.emit()
@@ -652,38 +772,45 @@ class AppState(QObject):
             )
 
         def on_err(err: str) -> None:
-            self.toast_requested.emit("error", "拉取收益失败", err)
+            if self.account_slot == account.slot:
+                self.toast_requested.emit("error", "拉取收益失败", err)
 
         worker.finished_plan.connect(on_ok)
         worker.failed.connect(on_err)
         worker.start()
 
     def sync_top1_to_queue(self) -> None:
+        if self.is_running:
+            self.toast_requested.emit("warning", "任务正在运行", "任务结束后再同步制造队列")
+            return
         if not self.profit_plan:
             self.toast_requested.emit("warning", "暂无行情数据", "请先点击刷新行情")
             return
         try:
-            sync_plan_to_user_config(self.profit_plan)
-            self.toast_requested.emit("success", "已同步到静态队列", "已将各部门每小时利润第 1 名写入 user_config.yaml")
+            sync_plan_to_user_config(self.profit_plan, path=self.account.ensure_user_config())
+            self.queue_updated.emit()
+            self.toast_requested.emit("success", "已同步到静态队列", f"已更新账号 {self.account_slot} 的制造队列")
         except Exception as exc:
             self.toast_requested.emit("error", "同步失败", str(exc))
 
     def add_exclude_item(self, item_name: str, dep: str = "", reason: str = "手动排除") -> None:
-        add_persisted_exclude(item_name, dep=dep, reason=reason)
-        self.excludes = load_persisted_excludes()
+        path = self.account.profit_exclude
+        add_persisted_exclude(item_name, dep=dep, reason=reason, path=path)
+        self.excludes = load_persisted_excludes(path)
         self.excludes_updated.emit(self.excludes)
         self.toast_requested.emit("info", "已加入排除列表", f"后续联机利润规划将自动跳过 {item_name}")
 
     def remove_exclude_item(self, item_name: str) -> None:
-        items = load_persisted_excludes()
+        path = self.account.profit_exclude
+        items = load_persisted_excludes(path)
         if item_name in items:
             del items[item_name]
             payload = {
                 "description": "自动记录的存在制造门槛/未解锁/人工排除的特勤处物品，联机获取收益方案时自动跳过。",
                 "items": items,
             }
-            PROFIT_EXCLUDE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            PROFIT_EXCLUDE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             self.excludes = items
             self.excludes_updated.emit(self.excludes)
             self.toast_requested.emit("success", "已移出排除列表", f"已恢复 {item_name}，可重新刷新行情生效")
@@ -691,17 +818,17 @@ class AppState(QObject):
     # ---------- 满仓告警 ----------
 
     def _load_stash_alert(self) -> dict[str, Any]:
-        if not STASH_ALERT_PATH.is_file():
+        path = self.account.stash_alert
+        if not path.is_file():
             return {}
         try:
-            data = json.loads(STASH_ALERT_PATH.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
     def clear_stash_alert(self) -> None:
-        if STASH_ALERT_PATH.is_file():
-            STASH_ALERT_PATH.unlink(missing_ok=True)
+        self.account.stash_alert.unlink(missing_ok=True)
         self.stash_alert = {}
         self._last_alert_mtime = 0.0
         for b in self.benches.values():
@@ -714,20 +841,35 @@ class AppState(QObject):
     # ---------- 云游戏外壳与截图 ----------
 
     def launch_cloud_shell(self, env_name: str | None = None) -> None:
+        if self.is_running:
+            return
         env = "prod" if self.is_release_mode else (env_name or str(self.gui_settings.get("env", "prod")))
+        slot = self.account_slot if env == "prod" else DEFAULT_ACCOUNT_SLOT
+        if env == "prod" and self.qq_slots_supported:
+            close_tasks = self._close_other_profiles(slot)
+            if close_tasks:
+                self._start_tasks(close_tasks, after_tasks=lambda: self._launch_shell_worker(env, slot))
+                return
+        self._launch_shell_worker(env, slot)
+
+    def _launch_shell_worker(self, env: str, slot: int) -> None:
         tag = "" if self.is_release_mode else f" ({env.upper()})"
-        self.log_received.emit(f"[GUI] 正在启动云游戏外壳{tag}...")
-        worker = CloudShellLaunchWorker(env, parent=self)
+        label = f"打开账号 {slot} 的云游戏" if self.qq_slots_supported else f"启动云游戏外壳{tag}"
+        self._current_task_label = label
+        self._shell_launching = True
+        self.task_state_changed.emit(True, label)
+        self.log_received.emit(f"[GUI] 正在{label}...")
+        worker = CloudShellLaunchWorker(env, AccountPaths(slot), parent=self)
         self._track_worker(worker)
 
         def on_ok(_hwnd: int, warn_msg: str) -> None:
             if warn_msg:
                 self.log_received.emit(f"[GUI] ⚠️ {warn_msg}")
-            self.log_received.emit(f"[GUI] 已启动云游戏外壳{tag}")
+            self.log_received.emit(f"[GUI] 已{label}")
             self.toast_requested.emit(
                 "success",
-                f"已启动云游戏外壳{tag}",
-                warn_msg or "浏览器窗口已就绪，如已登录可直接点击自动进特勤处或启动挂机",
+                f"已{label}",
+                warn_msg or "如出现登录页，请在云游戏窗口扫码登录",
             )
 
         def on_err(err: str) -> None:
@@ -736,7 +878,13 @@ class AppState(QObject):
 
         worker.succeeded.connect(on_ok)
         worker.failed.connect(on_err)
+        worker.finished.connect(self._on_shell_worker_finished)
         worker.start()
+
+    def _on_shell_worker_finished(self) -> None:
+        self._shell_launching = False
+        self._current_task_label = ""
+        self.task_state_changed.emit(False, "")
 
     def set_window_visible(self, visible: bool) -> None:
         self._window_visible = bool(visible)
@@ -765,12 +913,14 @@ class AppState(QObject):
         self._capture_in_flight = True
         env = str(self.gui_settings.get("env", "prod"))
         ctrl = str(self.gui_settings.get("controller", "auto"))
-        worker = FastPreviewWorker(env, ctrl, parent=self)
+        account = self.account
+        worker = FastPreviewWorker(env, ctrl, account, parent=self)
         self._track_worker(worker)
 
         def on_frame(img: QImage) -> None:
             self._capture_in_flight = False
-            self.screenshot_image_updated.emit(img)
+            if self.account_slot == account.slot:
+                self.screenshot_image_updated.emit(img)
 
         def on_err(_err: str) -> None:
             self._capture_in_flight = False
@@ -786,18 +936,21 @@ class AppState(QObject):
         env = str(self.gui_settings.get("env", "prod"))
         ctrl = str(self.gui_settings.get("controller", "auto"))
         port = int(self.gui_settings.get("cdp_port", 9229))
-        worker = CaptureWorker(env, ctrl, port, parent=self)
+        account = self.account
+        worker = CaptureWorker(env, ctrl, port, account, parent=self)
         self._track_worker(worker)
 
         def on_ok(path: str) -> None:
             self._capture_in_flight = False
+            if self.account_slot != account.slot:
+                return
             self.screenshot_updated.emit(path)
             if not silent:
                 self.log_received.emit(f"[GUI] 已刷新实时截图: {path}")
 
         def on_err(err: str) -> None:
             self._capture_in_flight = False
-            if not silent:
+            if not silent and self.account_slot == account.slot:
                 if self.is_running and self._cloud_sleeping_until and "未找到目标窗口" in err:
                     msg = f"当前处于省时长休眠中，云游戏外壳已自动关闭，将在 {self._cloud_sleeping_until} 自动唤醒"
                     self.toast_requested.emit("info", "云游戏省时长休眠中", msg)
@@ -824,46 +977,92 @@ class AppState(QObject):
 
     @property
     def is_running(self) -> bool:
-        return self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning
+        return self._runner_proc is not None or self._shell_launching
+
+    @property
+    def can_stop_task(self) -> bool:
+        return self._runner_proc is not None and not self._stop_requested
 
     def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
         if self.is_running:
             self.toast_requested.emit("warning", "任务正在运行", f"当前正在执行：{self._current_task_label}，请先停止")
             return
 
-        env_name = str(self.gui_settings.get("env", "prod"))
-        ctrl = str(self.gui_settings.get("controller", "auto"))
-        cdp_port = int(self.gui_settings.get("cdp_port", 9229))
-        level = str(self.gui_settings.get("profit_level", "all"))
-        save_draw = bool(self.gui_settings.get("save_draw", False))
-        ucfg = self.get_user_config()
-        keepalive = int(ucfg.get("cloud_keepalive_interval") or 180)
+        slot = self.account_slot
+        prep = []
+        if self.qq_slots_supported and not dry_run and task_name != "ExitCloudGameEntry":
+            prep = self._close_other_profiles(slot)
+        if self.qq_slots_supported and self.qq_account_count > 1:
+            task_label = f"账号 {slot} · {task_label}"
+        self._start_tasks([*prep, RunnerTask(slot, task_name, task_label, dry_run=dry_run)])
 
-        args = [
-            "-X",
-            "utf8",
-            "-u",
-            str(PROJECT_ROOT / "maa_runner.py"),
-            "--env",
-            env_name,
-            "--task",
-            task_name,
-            "--level",
-            level,
-            "--keepalive",
-            str(keepalive),
-            "--cdp-port",
-            str(cdp_port),
+    def start_qq_rotation(self, task_name: str) -> None:
+        if self.is_running or not self.qq_slots_supported or self.qq_account_count < 2:
+            return
+        if task_name not in ("BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry"):
+            raise ValueError("QQ 轮换需要单次收菜任务")
+        slots = range(DEFAULT_ACCOUNT_SLOT, self.qq_account_count + 1)
+        tasks = [
+            RunnerTask(slot, task_name, f"轮换收菜 · 账号 {slot}/{self.qq_account_count}", rotation=True)
+            for slot in slots
         ]
-        if ctrl != "auto":
-            args.extend(["--controller", ctrl])
-        if dry_run:
-            args.append("--dry-run")
-        if save_draw:
-            args.append("--save-draw")
-        else:
-            args.append("--no-save-draw")
+        self._batch_results = {}
+        self._set_rotation_summary("正在轮换收菜…")
+        self._start_tasks([*self._close_other_profiles(DEFAULT_ACCOUNT_SLOT), *tasks])
 
+    def _close_other_profiles(self, slot: int) -> list[RunnerTask]:
+        return [
+            RunnerTask(other, "", f"退出账号 {other} 的云游戏", close_shell=True)
+            for other in range(DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS + 1)
+            if other != slot and _find_preview_hwnd("prod", "cloud", other)
+        ]
+
+    def _start_tasks(self, tasks: list[RunnerTask], *, after_tasks: Callable[[], None] | None = None) -> None:
+        self._pending_tasks.extend(tasks)
+        self._after_tasks = after_tasks
+        self._stop_requested = False
+        self._advance_tasks()
+
+    def _advance_tasks(self) -> None:
+        if self._pending_tasks:
+            self._start_runner(self._pending_tasks.popleft())
+        elif self._after_tasks is not None:
+            launch = self._after_tasks
+            self._after_tasks = None
+            launch()
+        else:
+            self._finish_tasks()
+
+    def _start_runner(self, task: RunnerTask) -> None:
+        args = ["-X", "utf8", "-u", str(PROJECT_ROOT / "maa_runner.py"), "--account-slot", str(task.slot)]
+        if task.close_shell:
+            args.append("--close-existing-shell")
+        else:
+            try:
+                ucfg = load_user_config(AccountPaths(task.slot).ensure_user_config())
+                if not isinstance(ucfg, dict):
+                    raise ValueError("制造配置必须是 YAML 键值表")
+                keepalive = int(ucfg.get("cloud_keepalive_interval") or 180)
+            except (OSError, TypeError, ValueError, YAMLError) as exc:
+                self.log_received.emit(f"[GUI] 无法读取账号 {task.slot} 的配置：{exc}")
+                self._handle_task_result(task, AccountRunExit.UNSAFE_TO_SWITCH, crashed=True)
+                return
+            env_name = "prod" if task.rotation else str(self.gui_settings.get("env", "prod"))
+            ctrl = "cloud" if task.rotation else str(self.gui_settings.get("controller", "auto"))
+            args.extend([
+                "--env", env_name,
+                "--task", task.name,
+                "--level", str(self.gui_settings.get("profit_level", "all")),
+                "--keepalive", str(keepalive),
+                "--cdp-port", str(self.gui_settings.get("cdp_port", 9229)),
+                "--save-draw" if self.gui_settings.get("save_draw") else "--no-save-draw",
+            ])
+            if ctrl != "auto":
+                args.extend(["--controller", ctrl])
+            if task.dry_run:
+                args.append("--dry-run")
+            if task.rotation:
+                args.append("--finish-and-close")
         proc = QProcess(self)
         proc.setWorkingDirectory(str(PROJECT_ROOT))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -879,26 +1078,28 @@ class AppState(QObject):
         proc.errorOccurred.connect(self._on_proc_error)
 
         self._runner_proc = proc
-        self._current_task_label = task_label
+        self._runner_task = task
+        self._current_task_label = task.label
         self._stdout_buf = b""
 
-        if self.is_release_mode:
-            self.log_received.emit(f"═══ 启动任务 [{task_label}] ═══")
-        else:
-            self.log_received.emit(f"═══ 启动任务 [{task_label}] ({env_name.upper()} / {task_name}) ═══")
-        self.task_state_changed.emit(True, task_label)
+        self.log_received.emit(f"═══ 启动任务 [{task.label}] ═══")
+        self.task_state_changed.emit(True, task.label)
         proc.start(_resolve_python_exe(), args)
 
     def stop_maa_task(self) -> None:
-        if not self.is_running or self._runner_proc is None:
+        proc = self._runner_proc
+        if not self.can_stop_task or proc is None:
             return
+        self._stop_requested = True
+        self._pending_tasks.clear()
+        self.task_state_changed.emit(True, "正在停止任务")
         self.log_received.emit("[GUI] 正在停止当前任务...")
-        self._runner_proc.terminate()
-        QTimer.singleShot(2500, self._force_kill_if_still_running)
+        proc.terminate()
+        QTimer.singleShot(2500, lambda: self._force_kill_if_still_running(proc))
 
-    def _force_kill_if_still_running(self) -> None:
-        if self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning:
-            self._runner_proc.kill()
+    def _force_kill_if_still_running(self, proc: QProcess) -> None:
+        if self._runner_proc is proc and proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
 
     def _on_proc_output(self) -> None:
         if self._runner_proc is None:
@@ -908,32 +1109,44 @@ class AppState(QObject):
             raw_line, self._stdout_buf = self._stdout_buf.split(b"\n", 1)
             clean = _decode_bytes_line(raw_line)
             if clean:
-                self.log_received.emit(clean)
-                self._parse_log_line(clean)
+                self._handle_runner_log(clean)
 
-    def _on_proc_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
+    def _handle_runner_log(self, line: str) -> None:
+        self.log_received.emit(line)
+        if self._runner_task and self._runner_task.slot == self.account_slot and not self._runner_task.close_shell:
+            self._parse_log_line(line)
+
+    def _on_proc_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        proc = self._runner_proc
+        task = self._runner_task
+        if proc is None or task is None:
+            return
+        self._on_proc_output()
         if self._stdout_buf.strip():
             clean = _decode_bytes_line(self._stdout_buf)
             if clean:
-                self.log_received.emit(clean)
-                self._parse_log_line(clean)
-            self._stdout_buf = b""
+                self._handle_runner_log(clean)
+        self._stdout_buf = b""
 
-        label = self._current_task_label
         self._runner_proc = None
-        self._current_task_label = ""
+        self._runner_task = None
+        proc.deleteLater()
         self._cloud_sleeping_until = ""
-        self.task_state_changed.emit(False, "")
-        self.log_received.emit(f"═══ 任务结束 [{label}] (exit={exit_code}) ═══")
+        self.log_received.emit(f"═══ 任务结束 [{task.label}] (exit={exit_code}) ═══")
+        if task.slot == self.account_slot and not task.close_shell:
+            self._refresh_account_snapshot()
+            if not task.dry_run and task.name in (
+                "BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry", "BlackSiteProfitLoopEntry", "BlackSiteCraftLoopEntry"
+            ):
+                self.queue_updated.emit()
+        self._handle_task_result(task, exit_code, crashed=exit_status != QProcess.ExitStatus.NormalExit)
 
-        # 刷新磁盘状态（收益缓存、排除列表、工作台进度、满仓告警）
-        cached = load_cached_profit_plan()
-        if cached:
-            self.profit_plan = cached
-            self.profit_plan_updated.emit(cached)
-        self.excludes = load_persisted_excludes()
+    def _refresh_account_snapshot(self) -> None:
+        self.profit_plan = load_cached_profit_plan(self.account.profit_plan) or {}
+        self.profit_plan_updated.emit(self.profit_plan)
+        self.excludes = load_persisted_excludes(self.account.profit_exclude)
         self.excludes_updated.emit(self.excludes)
-        if BENCH_STATE_PATH.is_file():
+        if self.account.bench_state.is_file():
             self._load_bench_state()
         else:
             for b in self.benches.values():
@@ -944,15 +1157,75 @@ class AppState(QObject):
         self.benches_updated.emit()
         self._poll_files(force=True)
 
-        if exit_code == 0:
-            self.toast_requested.emit("success", "任务执行完成", f"{label} 已完成")
+    def _handle_task_result(self, task: RunnerTask, exit_code: int, *, crashed: bool) -> None:
+        if self._stop_requested:
+            self._finish_tasks(stopped=True)
+            return
+        if task.close_shell and not crashed and exit_code == AccountRunExit.FINISHED:
+            self._advance_tasks()
+            return
+        if task.rotation or task.close_shell:
+            result = AccountRunExit.UNSAFE_TO_SWITCH
+            if task.rotation and not crashed:
+                try:
+                    result = AccountRunExit(exit_code)
+                except ValueError:
+                    pass
+            reason = ACCOUNT_RUN_LABELS[result]
+            self.log_received.emit(f"[GUI] 账号 {task.slot}：{reason}")
+            if self._batch_results is not None:
+                self._batch_results[task.slot] = result
+            if result != AccountRunExit.UNSAFE_TO_SWITCH:
+                self._advance_tasks()
+            else:
+                batch = self._batch_results is not None
+                self._finish_tasks(interrupted=True)
+                if not batch:
+                    self.toast_requested.emit("warning", "账号切换已暂停", f"请先关闭账号 {task.slot} 的云游戏")
+            return
+        self._finish_tasks()
+        if not crashed and exit_code == 0:
+            self.toast_requested.emit("success", "任务执行完成", f"{task.label} 已完成")
         else:
-            self.toast_requested.emit("warning", "任务已中止或失败", f"{label} 退出码: {exit_code}")
+            self.toast_requested.emit("warning", "任务已中止或失败", f"{task.label} 退出码 {exit_code}")
+
+    def _set_rotation_summary(self, summary: str) -> None:
+        self.rotation_summary = summary
+        self.rotation_summary_changed.emit(summary)
+
+    def _finish_tasks(self, *, stopped: bool = False, interrupted: bool = False) -> None:
+        self._pending_tasks.clear()
+        self._after_tasks = None
+        self._stop_requested = False
+        self._current_task_label = ""
+        results = self._batch_results
+        self._batch_results = None
+        self.task_state_changed.emit(False, "")
+        if results is not None:
+            title = "轮换结束"
+            if interrupted:
+                title = "轮换已暂停"
+            elif stopped:
+                title = "轮换已停止"
+            summary = " · ".join(
+                f"账号 {slot} {ACCOUNT_RUN_LABELS[result]}" for slot, result in results.items()
+            )
+            if stopped or interrupted:
+                pending = [str(slot) for slot in range(1, self.qq_account_count + 1) if slot not in results]
+                if pending:
+                    summary = " · ".join(filter(None, (summary, f"未运行账号 {'、'.join(pending)}")))
+            self._set_rotation_summary(summary or title)
+            all_finished = bool(results) and all(result == AccountRunExit.FINISHED for result in results.values())
+            level = "success" if all_finished and not stopped else "warning"
+            self.toast_requested.emit(level, title, summary or title)
+        elif stopped:
+            self.toast_requested.emit("info", "任务已停止", "已取消后续任务")
 
     def _on_proc_error(self, err: QProcess.ProcessError) -> None:
         if err == QProcess.ProcessError.FailedToStart:
             self.log_received.emit("[GUI] ❌ 无法启动 maa_runner.py 进程")
             self.toast_requested.emit("error", "启动失败", "无法启动 Python 子进程，请检查环境")
+            self._on_proc_finished(-1, QProcess.ExitStatus.CrashExit)
 
     # ---------- 解析 MaaCraft 实时日志更新 4 制造台卡片 ----------
 
@@ -966,18 +1239,19 @@ class AppState(QObject):
     _LABEL_TO_DEP = {label: dep for dep, label in DEPARTMENT_LABELS.items()}
 
     def _load_bench_state(self) -> None:
-        if not BENCH_STATE_PATH.is_file():
+        path = self.account.bench_state
+        if not path.is_file():
             return
         try:
-            data = json.loads(BENCH_STATE_PATH.read_text(encoding="utf-8"))
-            self._last_bench_mtime = BENCH_STATE_PATH.stat().st_mtime
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self._last_bench_mtime = path.stat().st_mtime
         except Exception:
             return
         raw_benches = data.get("benches") if isinstance(data, dict) else None
         if not isinstance(raw_benches, dict):
             return
         now = time.time()
-        running = self._runner_proc is not None
+        running = self._runner_task is not None and self._runner_task.slot == self.account_slot
         for dep in DEPARTMENTS:
             item = raw_benches.get(dep)
             if not isinstance(item, dict):
@@ -1027,11 +1301,12 @@ class AppState(QObject):
                 "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 "benches": benches_payload,
             }
-            BENCH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = BENCH_STATE_PATH.with_name(f"{BENCH_STATE_PATH.name}.{os.getpid()}.tmp")
+            path = self.account.bench_state
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_path, BENCH_STATE_PATH)
-            self._last_bench_mtime = BENCH_STATE_PATH.stat().st_mtime
+            os.replace(tmp_path, path)
+            self._last_bench_mtime = path.stat().st_mtime
         except Exception:
             pass
 
@@ -1153,7 +1428,7 @@ class AppState(QObject):
         self._poll_files(force=False)
 
     def _latest_capture_path(self) -> Path:
-        prod_p = PROJECT_ROOT / "captures" / "latest.png"
+        prod_p = self.account.captures_dir / "latest.png"
         if self.is_release_mode:
             return prod_p
         env = str(self.gui_settings.get("env", "prod"))
@@ -1162,7 +1437,7 @@ class AppState(QObject):
             return dev_p
         if prod_p.is_file():
             return prod_p
-        return dev_p if dev_p.is_file() else prod_p
+        return dev_p if self.account_slot == DEFAULT_ACCOUNT_SLOT and dev_p.is_file() else prod_p
 
     def _poll_files(self, *, force: bool) -> None:
         # 1. 最新截图
@@ -1174,15 +1449,17 @@ class AppState(QObject):
                 self.screenshot_updated.emit(str(cap))
 
         # 2. 外部更新的制造台倒计时持久化文件
-        if BENCH_STATE_PATH.is_file():
-            mtime = BENCH_STATE_PATH.stat().st_mtime
+        bench_path = self.account.bench_state
+        if bench_path.is_file():
+            mtime = bench_path.stat().st_mtime
             if not force and mtime != self._last_bench_mtime:
                 self._load_bench_state()
                 self.benches_updated.emit()
 
         # 3. 满仓告警文件
-        if STASH_ALERT_PATH.is_file():
-            mtime = STASH_ALERT_PATH.stat().st_mtime
+        alert_path = self.account.stash_alert
+        if alert_path.is_file():
+            mtime = alert_path.stat().st_mtime
             if force or mtime != self._last_alert_mtime:
                 self._last_alert_mtime = mtime
                 self.stash_alert = self._load_stash_alert()

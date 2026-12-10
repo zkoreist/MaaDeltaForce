@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from agent.craft_service import PROJECT_ROOT
+from agent.accounts import PROJECT_ROOT
 
 GITHUB_REPO = "quensol/MaaDeltaForce"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -113,6 +113,7 @@ PROTECTED_USER_PATHS: tuple[str, ...] = (
     "config/bench_state.json",
     "config/stash_alert.json",
     "config/profit_plan.json",
+    "config/accounts",
     "cloud-shell/cache",
     "cloud-shell/debug",
     "captures",

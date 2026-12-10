@@ -36,7 +36,7 @@
             "display_short_side": 720,
             "win32": {
                 "class_regex": "^MaaEnd\\.CloudShell$",
-                "window_regex": "^DeltaForce CloudShell",
+                "window_regex": "^DeltaForce CloudShell$",
                 "screencap": "PrintWindow",
                 "mouse": "PostMessage",
                 "keyboard": "PostMessage"

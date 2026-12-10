@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from agent.accounts import AccountPaths, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS
+
 try:
     import winreg
 except ImportError:
@@ -23,8 +25,6 @@ DEFAULT_INJECT = SHELL_DIR / "start_inject.js"
 
 ENV_PROFILES = {
     "prod": {
-        "title": "DeltaForce CloudShell",
-        "user_data_dir": SHELL_DIR / "cache" / "start-qq" / "WebView2",
         "debug_port": 0,
         "url": "https://start.qq.com/game/special-all/?ADTAG=10000000#/game/600185?pass=1",
     },
@@ -35,6 +35,12 @@ ENV_PROFILES = {
         "url": "https://start.qq.com/game/special-all/?ADTAG=10000000#/game/600185?pass=1",
     },
 }
+
+
+def cloud_shell_window_title(env_name: str, account_slot: int = DEFAULT_ACCOUNT_SLOT) -> str:
+    if env_name == "dev":
+        return str(ENV_PROFILES["dev"]["title"])
+    return AccountPaths(account_slot).window_title
 
 
 WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -113,15 +119,17 @@ def build_command(args: argparse.Namespace) -> list[str]:
         raise FileNotFoundError(f"未找到外壳程序: {SHELL_EXE}")
 
     profile = ENV_PROFILES[args.env]
+    account = AccountPaths(getattr(args, "account_slot", DEFAULT_ACCOUNT_SLOT), project_root=BASE_DIR)
     url = args.url or profile["url"]
-    title = args.title or profile["title"]
+    title = args.title or cloud_shell_window_title(args.env, account.slot)
     debug_port = args.debug_port if args.debug_port is not None else profile["debug_port"]
-    user_data_dir = Path(args.user_data_dir).resolve() if args.user_data_dir else profile["user_data_dir"].resolve()
+    profile_dir = profile["user_data_dir"] if args.env == "dev" else account.webview_user_data_dir
+    user_data_dir = Path(args.user_data_dir).resolve() if args.user_data_dir else profile_dir.resolve()
 
     if args.env == "dev" and not args.user_data_dir:
         seed_dev_profile_if_needed(
             user_data_dir,
-            ENV_PROFILES["prod"]["user_data_dir"].resolve(),
+            AccountPaths(project_root=BASE_DIR).webview_user_data_dir.resolve(),
             fresh=args.fresh_profile,
         )
 
@@ -159,6 +167,10 @@ def build_command(args: argparse.Namespace) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="启动 DeltaForceSS 云游戏套壳浏览器（支持 prod / dev 环境隔离）")
     parser.add_argument("--env", choices=["prod", "dev"], default="prod", help="运行环境：prod=生产(无调试端口), dev=开发(开启 CDP 9229 + 独立缓存)")
+    parser.add_argument(
+        "--account-slot", type=int, choices=range(1, MAX_ACCOUNT_SLOTS + 1), default=DEFAULT_ACCOUNT_SLOT,
+        help="生产环境 START 账号槽位（默认: 1）",
+    )
     parser.add_argument("--url", default="", help="目标网址（留空则使用当前环境默认值）")
     parser.add_argument("--title", default="", help="窗口标题（留空则按环境自动区分）")
     parser.add_argument("--width", type=int, default=1280, help="客户区宽度 (默认: 1280)")
@@ -175,6 +187,8 @@ def main() -> int:
     parser.add_argument("--devtools", action="store_true", help="启动时打开 DevTools")
     parser.add_argument("--wait", action="store_true", help="阻塞等待外壳窗口关闭后再退出")
     args = parser.parse_args()
+    if args.account_slot != DEFAULT_ACCOUNT_SLOT and (args.env != "prod" or args.title or args.user_data_dir):
+        parser.error("额外账号槽位需要 prod 环境，并使用该槽位对应的窗口标题和登录目录")
 
     if not is_webview2_installed():
         print(

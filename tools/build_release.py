@@ -438,6 +438,7 @@ def create_app_update_archive(stage_dir: Path, update_zip_path: Path) -> None:
         "resource/model/",
         "cloud-shell/cache/",
         "cloud-shell/debug/",
+        "config/accounts/",
         "captures/",
         "debug/",
     )

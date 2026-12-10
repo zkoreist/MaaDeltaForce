@@ -143,7 +143,7 @@ class QueuePage(ScrollArea):
         self._queues: dict[str, list[tuple[str, int]]] = {d: [] for d in DEPARTMENTS}
         self._connect_signals()
         self.refresh_theme()
-        self._load_from_disk()
+        self._reload_account_queue()
         self._select_dep("tech")
 
     def _connect_signals(self) -> None:
@@ -154,6 +154,9 @@ class QueuePage(ScrollArea):
         self.btn_del.clicked.connect(self._on_delete_selected)
         self.btn_reload.clicked.connect(self._on_reload)
         self.btn_save.clicked.connect(self._on_save)
+        self.state.account_changed.connect(self._reload_account_queue)
+        self.state.queue_updated.connect(self._reload_account_queue)
+        self.state.task_state_changed.connect(lambda running, _: self.btn_save.setEnabled(not running))
 
     def refresh_theme(self) -> None:
         pal = surface_palette()
@@ -170,9 +173,15 @@ class QueuePage(ScrollArea):
             self._queues[dep] = parsed
 
     def _on_reload(self) -> None:
+        self._reload_account_queue()
+        self.state.toast_requested.emit("info", "已重新加载", "已重新读取当前账号的制造队列")
+
+    def _reload_account_queue(self, *_args) -> None:
+        self.sub_lbl.setText(
+            f"账号 {self.state.account_slot} · 用于静态队列模式或断网回退 · 数量填 -1 表示无限循环"
+        )
         self._load_from_disk()
         self._render_table()
-        self.state.toast_requested.emit("info", "已重新加载", "已从 user_config.yaml 重新读取队列")
 
     def _select_dep(self, dep: str) -> None:
         self.current_dep = dep

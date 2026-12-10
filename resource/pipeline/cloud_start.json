@@ -140,9 +140,9 @@
     "CloudStartLoginRequired": {
         "recognition": "OCR",
         "expected": [
-            "扫码登录",
-            "微信登录",
-            "QQ登录"
+            "扫码\\s*登录",
+            "微信\\s*登录",
+            "QQ\\s*登录"
         ],
         "roi": [
             250,
@@ -154,6 +154,33 @@
         "focus": {
             "Node.Recognition.Succeeded": "START 云游戏尚未登录，请先在套壳窗口中手动扫码登录后重试。"
         }
+    },
+    "CloudLoginScreenConfirmed": {
+        "recognition": "Or",
+        "any_of": [
+            "CloudStartLoginDialog",
+            "CloudQqLoginForm"
+        ],
+        "action": "DoNothing"
+    },
+    "CloudStartLoginDialog": {
+        "recognition": "And",
+        "all_of": [
+            "CloudExitStartLogo",
+            "CloudStartLoginRequired"
+        ],
+        "action": "DoNothing"
+    },
+    "CloudQqLoginForm": {
+        "recognition": "OCR",
+        "expected": "账号\\s*密码\\s*登录|快速\\s*安全\\s*登录",
+        "roi": [
+            250,
+            120,
+            780,
+            480
+        ],
+        "action": "DoNothing"
     },
     "ExitCloudGameEntry": {
         "recognition": "DirectHit",
