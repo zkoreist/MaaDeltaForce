@@ -38,14 +38,14 @@ def main() -> int:
     parser.add_argument("--controller", choices=["cloud", "cdp", "native"], default=None, help="覆盖控制器类型")
     parser.add_argument(
         "--account-slot", type=int, choices=range(1, MAX_ACCOUNT_SLOTS + 1), default=DEFAULT_ACCOUNT_SLOT,
-        help="生产环境 START 账号槽位（默认: 1）",
+        help="生产环境账号截图目录（默认: 1）",
     )
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
     parser.add_argument("--no-ocr", action="store_true", help="仅截图，不运行全屏 OCR 扫描")
     args = parser.parse_args()
     ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
-    if args.account_slot != DEFAULT_ACCOUNT_SLOT and (args.env != "prod" or ctrl_mode != "cloud"):
-        parser.error("额外账号槽位需要 prod 环境的 Win32 云游戏控制器")
+    if args.account_slot != DEFAULT_ACCOUNT_SLOT and (args.env != "prod" or ctrl_mode not in ("cloud", "native")):
+        parser.error("额外账号槽位需要 prod 环境的 Win32 控制器")
 
     captures_dir = AccountPaths(args.account_slot).captures_dir
     if args.env == "dev":

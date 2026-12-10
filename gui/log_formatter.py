@@ -68,6 +68,8 @@ def format_log_entry(raw_line: str) -> LogEntry:
         return LogEntry(ts, "warning", f"■ 任务已结束：{label}", text)
 
     # 3. 窗口与外壳连接
+    if "已暂停账号轮换" in text:
+        return LogEntry(ts, "warning", _RE_STRIP_PREFIX.sub("", text).strip(), text)
     if "休眠结束，正在自动唤醒云游戏外壳" in text:
         return LogEntry(ts, "phase", "休眠结束，正在自动唤醒云游戏窗口并准备下一轮收菜...", text)
     if "检测到云游戏外壳失联" in text:

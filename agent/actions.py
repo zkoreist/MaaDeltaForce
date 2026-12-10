@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import numpy as np
+from PIL import Image
 from maa.context import Context
 from maa.custom_action import CustomAction
 from rapidfuzz import fuzz
@@ -43,6 +44,22 @@ from agent.profit_service import (
 ROTATION_LOGIN_OVERRIDE = {
     "CloudStartLoginRequired": {"any_of": ["CloudLoginScreenConfirmed"], "action": "DoNothing"}
 }
+
+NATIVE_ENTRY_OVERRIDE = {
+    "EnterBlackSiteEntry": {"next": ["NativeEnterBlackSite"]},
+    "CloudStartEntry": {"enabled": False},
+    "ExitCloudGameEntry": {"enabled": False},
+}
+
+# CNUID 数字串是游戏身份，末尾可另带下划线和时间戳。仅接受水印整行。
+_NATIVE_UID_LINE = re.compile(
+    r"CN[\s-]*UID\s*[:：=]?\s*([0-9]+)(?:(?:\s*_\s*|\s+)(?:20[0-9]{10}|20[0-9]{12}))?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+class NativeIdentityError(RuntimeError):
+    """本地客户端未能确认预期游戏身份。"""
 
 
 class SecurityVerifyRequiredError(RuntimeError):
@@ -139,6 +156,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self.last_sleep_request: dict[str, Any] | None = None
         self.last_cycle_status = AccountRunExit.FAILED
         self.last_exit_confirmed = False
+        self.native_uid: str | None = None
         self._consecutive_nav_retries = 0
 
     # ---------- MaaFramework 原子操作封装（全 720p 坐标） ----------
@@ -619,7 +637,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
     def _notify_security_verify(self, reason: str, webhook_url: str = "") -> None:
         msg = (
             f"[账号安全验证告警] 账号 {self.account.slot} 的交易处购买触发安全验证（{reason}），"
-            "已立即中止本轮购买避免加重风控，请打开云游戏窗口扫码解锁后再继续。"
+            "已立即中止本轮购买，请在游戏窗口完成验证后再继续。"
         )
         print(f"[MaaCraft] ⚠️ {msg}")
 
@@ -949,7 +967,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         img = self._grab_image(context)
         if not self._is_on_craft_page(context, img):
-            finish_and_close = bool(params.get("finish_and_close", False))
+            finish_and_close = bool(params.get("finish_and_close", False)) and not params.get("native_rotation")
             self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=finish_and_close)
             if dry_run:
                 raise RuntimeError("当前不在特勤处制造主页面（dry_run 模式不自动跳转）")
@@ -963,10 +981,15 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 context.run_task("EnterBlackSiteEntry")
             img = self._grab_image(context)
             if not self._is_on_craft_page(context, img):
-                if finish_and_close:
-                    self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=True)
+                if finish_and_close or params.get("native_rotation"):
+                    self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=finish_and_close)
                 raise RuntimeError("无法进入特勤处制造主页面，请检查游戏画面")
 
+        if params.get("native_rotation"):
+            # 启动和实际进入制造页之间可能经历重新登录或账号变更。
+            self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=False)
+            if self._read_native_uid(context, img) != self.native_uid:
+                raise NativeIdentityError("制造页未显示已绑定账号的完整 UID")
         status = self._scan_all_departments(context, img)
         scan_ts = time.time()
         live_status: dict[str, tuple[int, str]] = dict(status)
@@ -1157,6 +1180,56 @@ class BlackSiteCraftOrchestrator(CustomAction):
         reco = context.run_recognition("CloudLoginScreenConfirmed", image)
         return bool(reco and reco.hit)
 
+    def _read_native_uid(self, context: Context, image: np.ndarray) -> str | None:
+        # 原始水印大小随游戏设置不同，先在原尺寸识别，再放大后重试。
+        height, width = image.shape[:2]
+        band = Image.fromarray(image[:max(1, height // 16), :max(1, width // 2)])
+        for crop in (band, band.resize((band.width * 2, band.height * 2), Image.Resampling.BICUBIC)):
+            result = context.run_recognition("NativeAccountWatermark", np.asarray(crop))
+            if not result or not result.hit:
+                continue
+            matches = [(item, _NATIVE_UID_LINE.fullmatch(item.text.strip())) for item in result.filtered_results]
+            candidates = [(item, match[1]) for item, match in matches if match]
+            if len(candidates) > 1:
+                return None
+            if candidates:
+                item, uid = candidates[0]
+                x, y, w, h = item.box
+                # 截断或拆行的数字不能用来核验完整 UID。
+                if x + w >= crop.width - 1:
+                    return None
+                for other in result.all_results:
+                    ox, oy, _, oh = other.box
+                    if x + w - 2 <= ox <= x + w + h and oy < y + h and y < oy + oh:
+                        if re.match(r"\s*[_0-9]", other.text):
+                            return None
+                return uid
+        return None
+
+    def _verify_native_identity(self, context: Context) -> None:
+        if not isinstance(self.native_uid, str) or not re.fullmatch(r"[0-9]+", self.native_uid):
+            raise NativeIdentityError("尚未绑定有效的游戏 UID")
+        deadline = time.monotonic() + 120
+        previous_match = False
+        while not context.tasker.stopping and time.monotonic() < deadline:
+            frame = self._grab_image(context)
+            security = self._check_security_verify(context, frame)
+            if security:
+                raise SecurityVerifyRequiredError(security)
+            uid = self._read_native_uid(context, frame)
+            if uid is not None:
+                if uid != self.native_uid:
+                    raise NativeIdentityError("当前游戏 UID 与绑定账号不匹配")
+                if previous_match:
+                    return
+                previous_match = True
+            else:
+                previous_match = False
+                # 进入游戏的模式选择界面可能还没有水印，只允许既有的多锚点入口。
+                context.run_task("NativeIdentityEntryStep")
+            time.sleep(0.5)
+        raise NativeIdentityError("未能确认绑定账号的游戏 UID")
+
     def _exit_cloud_game_for_wait(self, context: Context, image: np.ndarray | None = None) -> bool:
         """通过 START 菜单安全退游，并确认已经回到云游戏网页。"""
         try:
@@ -1177,12 +1250,15 @@ class BlackSiteCraftOrchestrator(CustomAction):
             return CustomAction.RunResult(success=False)
 
         self.last_cycle_status = AccountRunExit.FINISHED
+        native_rotation = bool(params.get("native_rotation"))
         try:
             if not close_only:
                 nav_retries = params.get("rotation_nav_retries")
                 if nav_retries is not None:
                     self._consecutive_nav_retries = int(nav_retries)
                 while not context.tasker.stopping:
+                    if native_rotation:
+                        self._verify_native_identity(context)
                     remain_times, stash_full, failed = self._run_one_cycle(context, params, cycle_idx)
                     self.last_cycle_status = AccountRunExit.PARTIAL if stash_full or failed else AccountRunExit.FINISHED
                     if nav_retries is None:
@@ -1201,6 +1277,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         "nav_retries": min(2, self._consecutive_nav_retries),
                     }
                     break
+        except NativeIdentityError as exc:
+            print(f"[MaaCraft] 账号 {self.account.slot}：{exc}，请检查本地启动器登录及 UID 绑定")
+            self.last_cycle_status = AccountRunExit.NEEDS_LOGIN
         except StartLoginRequiredError as exc:
             print(f"[MaaCraft] {exc}")
             self.last_cycle_status = AccountRunExit.NEEDS_LOGIN
@@ -1215,6 +1294,10 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         if context.tasker.stopping:
             return CustomAction.RunResult(success=False)
+
+        if native_rotation:
+            # 本地 runner 独占目标进程，负责正常关闭并等待该进程退出。
+            return CustomAction.RunResult(success=self.last_cycle_status in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL))
 
         img = self._grab_image(context)
         if self._check_security_verify(context, img):

@@ -28,10 +28,13 @@ class AccountRunExit(IntEnum):
 class RotationSchedule:
     """Track the next unattended run for each account using the runner's wake times."""
 
-    def __init__(self, account_count: int) -> None:
+    def __init__(self, account_count: int, *, only_slot: int | None = None) -> None:
         if type(account_count) is not int or not 1 <= account_count <= MAX_ACCOUNT_SLOTS:
             raise ValueError(f"账号数量必须是 1–{MAX_ACCOUNT_SLOTS} 的整数")
-        self._due = {slot: 0.0 for slot in range(1, account_count + 1)}
+        if only_slot is not None and (type(only_slot) is not int or not 1 <= only_slot <= account_count):
+            raise ValueError("当前账号未启用")
+        slots = range(1, account_count + 1) if only_slot is None else (only_slot,)
+        self._due = {slot: 0.0 for slot in slots}
         self._retries: dict[int, int] = {}
 
     def next_account(self) -> tuple[int, float] | None:

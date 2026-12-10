@@ -110,6 +110,8 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "onboarding_completed": False,
     "qq_account_count": 1,
     "qq_account_slot": DEFAULT_ACCOUNT_SLOT,
+    "native_account_count": 1,
+    "native_account_slot": DEFAULT_ACCOUNT_SLOT,
 }
 
 ACCOUNT_RUN_LABELS = {
@@ -118,7 +120,7 @@ ACCOUNT_RUN_LABELS = {
     AccountRunExit.NEEDS_LOGIN: "待重新登录",
     AccountRunExit.NEEDS_SECURITY_VERIFICATION: "待安全验证",
     AccountRunExit.FAILED: "任务失败",
-    AccountRunExit.UNSAFE_TO_SWITCH: "未确认退游或关闭窗口",
+    AccountRunExit.UNSAFE_TO_SWITCH: "换号已暂停（查看日志）",
 }
 
 
@@ -580,6 +582,7 @@ class AppState(QObject):
         self._batch_results: dict[int, AccountRunExit] | None = None
         self._rotation_schedule: RotationSchedule | None = None
         self._rotation_task_name = ""
+        self._rotation_slots: tuple[int, ...] = ()
         self._rotation_next_run_at: float | None = None
         self._rotation_wake_at: float | None = None
         self._rotation_nav_retries: dict[int, int] = {}
@@ -620,16 +623,16 @@ class AppState(QObject):
 
     @staticmethod
     def _qq_slots_supported(settings: dict[str, Any]) -> bool:
-        return settings.get("env") == "prod" and settings.get("controller") in ("auto", "cloud")
+        return settings.get("env") == "prod" and settings.get("controller") in ("auto", "cloud", "native")
 
     @staticmethod
     def _qq_count(settings: dict[str, Any]) -> int:
-        count = settings.get("qq_account_count")
+        count = settings.get("native_account_count" if settings.get("controller") == "native" else "qq_account_count")
         return count if type(count) is int and 1 <= count <= MAX_ACCOUNT_SLOTS else 1
 
     @classmethod
     def _selected_slot(cls, settings: dict[str, Any]) -> int:
-        slot = settings.get("qq_account_slot")
+        slot = settings.get("native_account_slot" if settings.get("controller") == "native" else "qq_account_slot")
         if cls._qq_slots_supported(settings) and type(slot) is int and 1 <= slot <= cls._qq_count(settings):
             return slot
         return DEFAULT_ACCOUNT_SLOT
@@ -637,6 +640,10 @@ class AppState(QObject):
     @property
     def qq_slots_supported(self) -> bool:
         return self._qq_slots_supported(self.gui_settings)
+
+    @property
+    def native_accounts(self) -> bool:
+        return self.qq_slots_supported and self.gui_settings.get("controller") == "native"
 
     @property
     def qq_account_count(self) -> int:
@@ -660,8 +667,8 @@ class AppState(QObject):
             if count > self.qq_account_count and not self._prepare_account_configs(count):
                 return
             self.save_gui_settings({
-                "qq_account_count": count,
-                "qq_account_slot": min(self.account_slot, count),
+                ("native_account_count" if self.native_accounts else "qq_account_count"): count,
+                ("native_account_slot" if self.native_accounts else "qq_account_slot"): min(self.account_slot, count),
             })
 
     def _prepare_account_configs(self, count: int) -> bool:
@@ -683,7 +690,8 @@ class AppState(QObject):
                 self.toast_requested.emit("error", "无法读取账号配置", str(exc))
                 self.settings_updated.emit(dict(self.gui_settings))
                 return
-            self.save_gui_settings({"qq_account_slot": slot})
+            key = "native_account_slot" if self.native_accounts else "qq_account_slot"
+            self.save_gui_settings({key: slot})
 
     def _load_gui_settings(self) -> dict[str, Any]:
         merged = dict(DEFAULT_GUI_SETTINGS)
@@ -863,7 +871,7 @@ class AppState(QObject):
     # ---------- 云游戏外壳与截图 ----------
 
     def launch_cloud_shell(self, env_name: str | None = None) -> None:
-        if self.is_running:
+        if self.is_running or self.gui_settings.get("controller") == "native":
             return
         env = "prod" if self.is_release_mode else (env_name or str(self.gui_settings.get("env", "prod")))
         slot = self.account_slot if env == "prod" else DEFAULT_ACCOUNT_SLOT
@@ -930,6 +938,10 @@ class AppState(QObject):
 
     def capture_preview_frame(self) -> None:
         """极速内存抓帧，专为自动刷新预览设计（支持 1/3 秒实时刷新，不写盘、不启子进程）。"""
+        if self.native_accounts and self.rotation_running and (
+            self._runner_task is None or self._runner_task.slot != self.account_slot
+        ):
+            return
         if self._capture_in_flight:
             return
         self._capture_in_flight = True
@@ -952,6 +964,12 @@ class AppState(QObject):
         worker.start()
 
     def capture_now(self, *, silent: bool = False) -> None:
+        if self.native_accounts and self.rotation_running and (
+            self._runner_task is None or self._runner_task.slot != self.account_slot
+        ):
+            if not silent:
+                self.toast_requested.emit("info", "当前账号未运行", "等待该账号的本地客户端启动后再截图")
+            return
         if self._capture_in_flight:
             return
         self._capture_in_flight = True
@@ -1012,26 +1030,50 @@ class AppState(QObject):
 
         slot = self.account_slot
         prep = []
-        if self.qq_slots_supported and not dry_run and task_name != "ExitCloudGameEntry":
+        if self.native_accounts and not dry_run and task_name in (
+            "BlackSiteProfitLoopEntry", "BlackSiteCraftLoopEntry", "BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry"
+        ):
+            from agent.native_launcher import native_profile_dir
+            bound = (native_profile_dir(slot, PROJECT_ROOT) / "profile.json").is_file()
+            if self.qq_account_count > 1 or bound:
+                is_profit = task_name in ("BlackSiteProfitLoopEntry", "BlackSiteProfitCraftEntry")
+                entry = "BlackSiteProfitCraftEntry" if is_profit else "BlackSiteAutoCraftEntry"
+                self.start_qq_rotation(entry, loop=task_name.endswith("LoopEntry"), only_slot=slot)
+                return
+        if self.native_accounts and self.qq_account_count > 1:
+            self.toast_requested.emit("info", "本地多账号模式", "请使用收菜或轮换按钮，从启动器进入并核对当前账号")
+            return
+        if self.qq_slots_supported and not self.native_accounts and not dry_run and task_name != "ExitCloudGameEntry":
             prep = self._close_other_profiles(slot)
         if self.qq_slots_supported and self.qq_account_count > 1:
             task_label = f"账号 {slot} · {task_label}"
         self._start_tasks([*prep, RunnerTask(slot, task_name, task_label, dry_run=dry_run)])
 
-    def start_qq_rotation(self, task_name: str, *, loop: bool = False) -> None:
-        if self.is_running or not self.qq_slots_supported or self.qq_account_count < 2:
+    def start_qq_rotation(self, task_name: str, *, loop: bool = False, only_slot: int | None = None) -> None:
+        if self.is_running or not self.qq_slots_supported or (not self.native_accounts and self.qq_account_count < 2):
             return
         if task_name not in ("BlackSiteProfitCraftEntry", "BlackSiteAutoCraftEntry"):
             raise ValueError("QQ 轮换需要单次收菜任务")
         if not self._prepare_account_configs(self.qq_account_count):
             return
-        tasks = self._close_other_profiles(DEFAULT_ACCOUNT_SLOT)
+        if self.native_accounts:
+            from agent.native_launcher import load_native_profile, validate_native_profiles
+            try:
+                if only_slot is None:
+                    validate_native_profiles(self.qq_account_count, root=PROJECT_ROOT)
+                else:
+                    load_native_profile(only_slot, root=PROJECT_ROOT)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.toast_requested.emit("warning", "请先绑定本地账号", str(exc))
+                return
+        tasks = [] if self.native_accounts else self._close_other_profiles(DEFAULT_ACCOUNT_SLOT)
         self._rotation_task_name = task_name
+        self._rotation_slots = tuple(range(1, self.qq_account_count + 1)) if only_slot is None else (only_slot,)
         self._batch_results = {}
         if loop:
-            self._rotation_schedule = RotationSchedule(self.qq_account_count)
+            self._rotation_schedule = RotationSchedule(self.qq_account_count, only_slot=only_slot)
         else:
-            tasks.extend(self._rotation_task(slot) for slot in range(1, self.qq_account_count + 1))
+            tasks.extend(self._rotation_task(slot) for slot in self._rotation_slots)
         self._set_rotation_summary("正在循环轮换收菜…" if loop else "正在轮换收菜…")
         self._start_tasks(tasks)
 
@@ -1105,7 +1147,9 @@ class AppState(QObject):
                 self._handle_task_result(task, AccountRunExit.UNSAFE_TO_SWITCH, crashed=True)
                 return
             env_name = "prod" if task.rotation else str(self.gui_settings.get("env", "prod"))
-            ctrl = "cloud" if task.rotation else str(self.gui_settings.get("controller", "auto"))
+            ctrl = str(self.gui_settings.get("controller", "auto"))
+            if task.rotation and ctrl == "auto":
+                ctrl = "cloud"
             args.extend([
                 "--env", env_name,
                 "--task", task.name,
@@ -1257,7 +1301,7 @@ class AppState(QObject):
             schedule = self._rotation_schedule
             if (schedule is not None and self._rotation_next_run_at is None
                     and result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL)):
-                self.log_received.emit(f"[GUI] 账号 {task.slot} 已关闭外壳，但未收到下一次唤醒时间")
+                self.log_received.emit(f"[GUI] 账号 {task.slot} 已退出游戏，但未收到下一次唤醒时间")
                 result = AccountRunExit.FAILED
             reason = ACCOUNT_RUN_LABELS[result]
             self.log_received.emit(f"[GUI] 账号 {task.slot}：{reason}")
@@ -1295,6 +1339,8 @@ class AppState(QObject):
         self._after_tasks = None
         self._rotation_schedule = None
         self._rotation_task_name = ""
+        slots = self._rotation_slots
+        self._rotation_slots = ()
         self._rotation_next_run_at = None
         self._rotation_wake_at = None
         self._rotation_nav_retries.clear()
@@ -1311,7 +1357,7 @@ class AppState(QObject):
             elif stopped:
                 title = "轮换已停止"
             if stopped or interrupted:
-                pending = [str(slot) for slot in range(1, self.qq_account_count + 1) if slot not in results]
+                pending = [str(slot) for slot in slots if slot not in results]
                 if pending:
                     summary = " · ".join(filter(None, (summary, f"未运行账号 {'、'.join(pending)}")))
                 self._set_rotation_summary(f"{title} · {summary}" if summary else title)

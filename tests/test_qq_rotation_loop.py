@@ -67,6 +67,86 @@ class RotationLoopTests(unittest.TestCase):
         self.clock.return_value += seconds
         self.state._tick_timer.timeout.emit()
 
+    def test_native_loop_runs_one_or_five_profiles_without_cloud_cleanup(self) -> None:
+        self.state.save_gui_settings({"controller": "native"})
+        with (
+            patch("agent.native_launcher.validate_native_profiles") as validate,
+            patch.object(self.state, "_close_other_profiles") as close_cloud,
+            patch.object(gui, "_find_preview_hwnd") as find_cloud,
+            patch.object(self.state, "_launch_shell_worker") as launch_cloud,
+        ):
+            self.state.launch_cloud_shell()
+            for count in (1, 5):
+                with self.subTest(count=count):
+                    self.start.reset_mock()
+                    self.state.set_qq_account_count(count)
+                    self.state.start_qq_rotation(self.ENTRY, loop=True)
+                    validate.assert_called_with(count, root=self.root)
+                    for slot in range(1, count + 1):
+                        self.finish(ready_in=10 if slot == count else 60)
+                    self.assertEqual(self.launched_slots(), list(range(1, count + 1)))
+                    self.assertIsNone(self.state._runner_proc)
+                    self.tick_after(10)
+                    self.assertEqual(self.launched_slots()[-1], count)
+                    for call in self.start.call_args_list:
+                        args = call.args[1]
+                        self.assertEqual(args[args.index("--controller") + 1], "native")
+                        self.assertIn("--rotation-loop-step", args)
+                    self.state.stop_maa_task()
+                    self.finish()
+                    self.assertFalse(self.state.is_running)
+            find_cloud.assert_not_called()
+            close_cloud.assert_not_called()
+            launch_cloud.assert_not_called()
+
+    def test_native_current_account_loop_keeps_selected_slot(self) -> None:
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.set_qq_account_count(5)
+        self.state.select_qq_account(4)
+        with (
+            patch("agent.native_launcher.validate_native_profiles") as validate_all,
+            patch("agent.native_launcher.load_native_profile") as load_one,
+        ):
+            self.state.start_maa_task("BlackSiteCraftLoopEntry", "当前账号循环")
+        load_one.assert_called_once_with(4, root=self.root)
+        validate_all.assert_not_called()
+        self.finish(ready_in=30)
+        self.tick_after(30)
+        self.assertEqual(self.launched_slots(), [4, 4])
+        for call in self.start.call_args_list:
+            args = call.args[1]
+            self.assertEqual(args[args.index("--controller") + 1], "native")
+            self.assertNotIn("--rotation-peer-due-at", args)
+        self.finish(AccountRunExit.UNSAFE_TO_SWITCH)
+        self.assertFalse(self.state.is_running)
+        self.assertIn("账号 4", self.state.rotation_summary)
+        self.assertNotIn("未运行账号", self.state.rotation_summary)
+
+    def test_stopping_selected_native_slot_before_result_lists_only_that_slot(self) -> None:
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.set_qq_account_count(5)
+        self.state.select_qq_account(3)
+        with patch("agent.native_launcher.load_native_profile"):
+            self.state.start_maa_task("BlackSiteCraftLoopEntry", "当前账号循环")
+        self.state.stop_maa_task()
+        self.finish()
+        self.assertFalse(self.state.is_running)
+        self.assertEqual(self.state.rotation_summary, "轮换已停止 · 未运行账号 3")
+
+    def test_native_loop_requires_all_calibrations_before_any_launch(self) -> None:
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.set_qq_account_count(5)
+        notices = []
+        self.state.toast_requested.connect(lambda _level, title, message: notices.append((title, message)))
+        with patch("agent.native_launcher.validate_native_profiles", side_effect=FileNotFoundError("账号 5 缺少配置")) as validate:
+            self.state.start_qq_rotation(self.ENTRY, loop=True)
+        validate.assert_called_once_with(5, root=self.root)
+        self.assertIn(("请先绑定本地账号", "账号 5 缺少配置"), notices)
+        self.start.assert_not_called()
+        self.tick_after(86400)
+        self.start.assert_not_called()
+        self.assertFalse(self.state.is_running)
+
     def test_all_enabled_counts_run_a_fair_first_pass_and_tied_deadlines(self) -> None:
         for count in range(2, 6):
             with self.subTest(count=count):

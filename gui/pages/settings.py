@@ -106,8 +106,8 @@ class SettingsPage(ScrollArea):
             self.spin_cdp.hide()
 
         c_auto_exit = SettingsRowCard(
-            "等待期间自动退出云游戏（省时长）",
-            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏省时长，并在完工前 2.5 分钟自动重启收菜",
+            "等待期间自动退出游戏",
+            "收菜后长时间等待时退出，在完工前重新启动。适用于云游戏和已绑定的本地账号轮换",
             container,
         )
         self.sw_auto_exit = SwitchButton(c_auto_exit)
@@ -115,7 +115,7 @@ class SettingsPage(ScrollArea):
         grp_auto.addSettingCard(c_auto_exit)
         self._cards.append(c_auto_exit)
 
-        c_keep = SettingsRowCard("云游戏保活间隔（秒）", "短时等待或未开启自动退出时定期发送后台悬停，防止云游戏闲置断线", container)
+        c_keep = SettingsRowCard("在线保活间隔（秒）", "短时等待或关闭自动退出时，定期在游戏窗口内悬停", container)
         self.spin_keepalive = SpinBox(c_keep)
         self.spin_keepalive.setRange(30, 1800)
         self.spin_keepalive.setSingleStep(30)

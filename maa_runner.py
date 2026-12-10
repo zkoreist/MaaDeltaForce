@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ from agent.accounts import (
     AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS, MAX_REBIND_RETRIES,
     REBIND_RETRY_DELAY, ROTATION_PLAN_PREFIX,
 )
-from agent.actions import ROTATION_LOGIN_OVERRIDE, BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
+from agent.actions import NATIVE_ENTRY_OVERRIDE, ROTATION_LOGIN_OVERRIDE, BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
 from cdp_controller import CdpCloudController
 from launch_cloud_shell import cloud_shell_window_title
 
@@ -290,8 +291,8 @@ def _check_cloud_shell_black_border(controller: Any) -> None:
         pass
 
 
-def _connect_controller_with_checks(args: argparse.Namespace) -> tuple[Any, int]:
-    ctrl_obj, hwnd = create_controller(args)
+def _connect_controller_with_checks(args: argparse.Namespace, *, native_hwnd: int | None = None) -> tuple[Any, int]:
+    ctrl_obj, hwnd = create_controller(args, native_hwnd=native_hwnd)
     if not ctrl_obj.post_connection().wait().succeeded:
         raise RuntimeError("控制器连接失败")
     ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
@@ -300,7 +301,7 @@ def _connect_controller_with_checks(args: argparse.Namespace) -> tuple[Any, int]
     return ctrl_obj, hwnd
 
 
-def create_controller(args: argparse.Namespace) -> tuple[Any, int]:
+def create_controller(args: argparse.Namespace, *, native_hwnd: int | None = None) -> tuple[Any, int]:
     if args.test_image:
         ctrl = StaticImageController(Path(args.test_image).resolve())
         ctrl.set_screenshot_target_short_side(720)
@@ -364,8 +365,8 @@ def create_controller(args: argparse.Namespace) -> tuple[Any, int]:
             keyboard_method=MaaWin32InputMethodEnum.PostMessage,
         )
     else:
-        hwnd, cls, title = find_target_hwnd(r"^UnrealWindow$", r"三角洲行动")
-        print(f"[Runner][{args.env.upper()}] 已匹配本地游戏窗口: HWND={hwnd}, class={cls!r}, title={title!r}")
+        hwnd = native_hwnd or find_target_hwnd(r"^UnrealWindow$", r"三角洲行动")[0]
+        print(f"[Runner][{args.env.upper()}] 已匹配本地游戏窗口: HWND={hwnd}")
         ctrl = Win32Controller(
             hWnd=hwnd,
             screencap_method=MaaWin32ScreencapMethodEnum.DXGI_DesktopDup_Window,
@@ -399,10 +400,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--account-slot", type=int, choices=range(1, MAX_ACCOUNT_SLOTS + 1), default=DEFAULT_ACCOUNT_SLOT,
-        help="生产环境 START 账号槽位（默认: 1）",
+        help="生产环境 QQ 账号槽位（默认: 1）",
     )
     shell_mode = parser.add_mutually_exclusive_group()
-    shell_mode.add_argument("--finish-and-close", action="store_true", help="完成一轮收菜后确认退出云游戏并关闭外壳")
+    shell_mode.add_argument("--finish-and-close", action="store_true", help="轮换任务完成后退出对应的本地游戏或云游戏外壳")
     shell_mode.add_argument("--close-existing-shell", action="store_true", help="确认已打开外壳的云游戏已退出后关闭外壳")
     parser.add_argument(
         "--rotation-loop-step", type=int, choices=range(3), metavar="NAV_RETRIES",
@@ -437,12 +438,13 @@ def main() -> int:
     if args.rotation_peer_due_at is not None and args.rotation_loop_step is None:
         parser.error("--rotation-peer-due-at 需要 --rotation-loop-step")
     prod_cloud = args.env == "prod" and args.controller in (None, "cloud")
-    if (args.account_slot != DEFAULT_ACCOUNT_SLOT or strict) and not prod_cloud:
-        parser.error("账号轮换和额外账号槽位需要 prod 环境的 Win32 云游戏控制器")
+    native_rotation = args.env == "prod" and args.controller == "native" and args.finish_and_close
+    if (args.account_slot != DEFAULT_ACCOUNT_SLOT or strict) and not (prod_cloud or native_rotation):
+        parser.error("额外账号须使用 prod 云游戏，或使用 prod native 的 --finish-and-close 本地账号轮换")
     if strict and (
         args.task not in SINGLE_CRAFT_TASKS or args.loop or args.dry_run or args.test_image or args.no_auto_exit
     ):
-        parser.error("账号轮换只能用于实机单次任务，且需要自动退出云游戏")
+        parser.error("账号轮换需要可确认退出的实机单次收菜任务")
     if args.close_existing_shell:
         args.no_auto_launch = True
 
@@ -456,6 +458,11 @@ def main() -> int:
 
 
 def _run_task(args: argparse.Namespace) -> int:
+    with ExitStack() as resources:
+        return _run_task_with_resources(args, resources)
+
+
+def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> int:
     account = AccountPaths(args.account_slot)
     strict = args.finish_and_close or args.close_existing_shell
 
@@ -484,11 +491,14 @@ def _run_task(args: argparse.Namespace) -> int:
         account.ensure_user_config()
     Tasker.set_log_dir(str(log_dir))
     save_draw = (args.env == "dev" or args.save_draw) and not args.no_save_draw
+    if strict and args.controller == "native":
+        save_draw = False
     Tasker.set_save_draw(save_draw)
     # 轮换中的登录和验证页面可能显示二维码，避免进入自动诊断截图。
     Tasker.set_save_on_error(not strict)
 
     orchestrator = BlackSiteCraftOrchestrator(account)
+    native_client = None
     resource = Resource()
     resource.register_custom_action("BlackSiteFetchProfitsAction", BlackSiteFetchProfitsAction(account))
     resource.register_custom_action("BlackSiteCraftOrchestrator", orchestrator)
@@ -498,6 +508,18 @@ def _run_task(args: argparse.Namespace) -> int:
     if not resource.post_bundle(str(RESOURCE_DIR)).wait().succeeded:
         raise RuntimeError(f"加载资源包失败: {RESOURCE_DIR}")
     print(f"[Runner][{args.env.upper()}] 资源加载完成，已加载节点数: {len(resource.node_list)}")
+
+    if strict and args.controller == "native":
+        from agent.native_client import NativeClient, exclusive_native_rotation, game_window, require_stopped_game
+        from agent.native_launcher import launch_native_profile, load_native_profile
+
+        resources.enter_context(exclusive_native_rotation())
+        profile = load_native_profile(account.slot, root=PROJECT_ROOT)
+        require_stopped_game()
+        hwnd = launch_native_profile(profile, game_window)
+        native_client = NativeClient(hwnd)
+        resources.callback(native_client.release)
+        orchestrator.native_uid = profile.uid
 
     stop_requested = False
 
@@ -517,7 +539,11 @@ def _run_task(args: argparse.Namespace) -> int:
         last_exc: Exception | None = None
         for attempt in range(1, max(1, int(max_attempts)) + 1):
             try:
-                ctrl_obj, hwnd = _connect_controller_with_checks(args)
+                if native_client is None:
+                    ctrl_obj, hwnd = _connect_controller_with_checks(args)
+                else:
+                    native_client.check_window()
+                    ctrl_obj, hwnd = _connect_controller_with_checks(args, native_hwnd=native_client.hwnd)
                 if not tasker_obj.bind(resource, ctrl_obj):
                     raise RuntimeError("Tasker 绑定 Resource/Controller 失败")
                 return ctrl_obj, hwnd
@@ -551,7 +577,7 @@ def _run_task(args: argparse.Namespace) -> int:
     )
 
     def _build_override(cycle_idx: int) -> dict[str, Any]:
-        override: dict[str, Any] = {}
+        override: dict[str, Any] = dict(NATIVE_ENTRY_OVERRIDE) if ctrl_mode == "native" else {}
         if args.task == "BlackSiteFetchProfitsEntry":
             override[args.task] = {
                 "custom_action_param": {
@@ -574,7 +600,7 @@ def _run_task(args: argparse.Namespace) -> int:
                 "cycle_idx": int(cycle_idx),
                 "runner_handles_shell_sleep": runner_managed_cloud_loop,
             }
-            if args.no_auto_exit or ctrl_mode == "native":
+            if args.no_auto_exit or (ctrl_mode == "native" and native_client is None):
                 cap_param["auto_exit_cloud_on_wait"] = False
             if strict:
                 cap_param["finish_and_close"] = args.finish_and_close
@@ -582,7 +608,10 @@ def _run_task(args: argparse.Namespace) -> int:
                 if args.rotation_loop_step is not None:
                     cap_param["rotation_nav_retries"] = args.rotation_loop_step
                     cap_param["rotation_peer_due_at"] = args.rotation_peer_due_at
-                override.update(ROTATION_LOGIN_OVERRIDE)
+                if native_client is not None:
+                    cap_param["native_rotation"] = True
+                else:
+                    override.update(ROTATION_LOGIN_OVERRIDE)
             override[args.task] = {"custom_action_param": cap_param}
         return override
 
@@ -592,7 +621,9 @@ def _run_task(args: argparse.Namespace) -> int:
     while not stop_requested:
         pipeline_override = _build_override(cycle_idx)
         orchestrator.last_sleep_request = None
-        if strict:
+        if native_client is not None:
+            native_client.check_window()
+        elif strict:
             window = _account_cloud_window(account.slot, exclusive=args.finish_and_close)
             if window is None or window[0] != hwnd:
                 raise RuntimeError("绑定的云游戏外壳已关闭或更换")
@@ -609,7 +640,13 @@ def _run_task(args: argparse.Namespace) -> int:
             if stop_requested:
                 tasker.post_stop().wait()
                 return AccountRunExit.UNSAFE_TO_SWITCH
-            result = _finish_account_task(account.slot, hwnd, orchestrator, close_only=args.close_existing_shell)
+            if native_client is not None:
+                native_client.finish(tasker)
+                result = orchestrator.last_cycle_status
+                if not job.succeeded and result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL):
+                    result = AccountRunExit.FAILED
+            else:
+                result = _finish_account_task(account.slot, hwnd, orchestrator, close_only=args.close_existing_shell)
             if result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL) and orchestrator.last_sleep_request:
                 print(ROTATION_PLAN_PREFIX + json.dumps(orchestrator.last_sleep_request), flush=True)
             return result

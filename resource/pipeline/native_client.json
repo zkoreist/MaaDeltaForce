@@ -1,0 +1,66 @@
+{
+    "NativeAccountWatermark": {
+        "recognition": "OCR",
+        "threshold": 0.82,
+        "action": "DoNothing"
+    },
+    "NativeConfirmClientExit": {
+        "recognition": "And",
+        "all_of": ["NativeClientExitQuestion", "NativeClientExitButton"],
+        "box_index": 1,
+        "action": "Click",
+        "timeout": 4000,
+        "rate_limit": 300,
+        "post_delay": 0
+    },
+    "NativeClientExitQuestion": {
+        "recognition": "OCR",
+        "expected": "^(?:您|你)?(?:是否(?:确定|确认)?|确定|确认)(?:要)?退出(?:当前)?游戏(?:并返回桌面)?(?:吗)?[？?]?$",
+        "roi": [230, 165, 820, 230],
+        "action": "DoNothing"
+    },
+    "NativeClientExitButton": {
+        "recognition": "OCR",
+        "expected": "^(?:确认退出|退出游戏|确定|确认|退出)$",
+        "roi": [305, 400, 670, 165],
+        "action": "DoNothing"
+    },
+    "NativeIdentityEntryStep": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "pre_delay": 0,
+        "post_delay": 0,
+        "next": [
+            "ModeSelectConfirmEnterHazard",
+            "ModeSelectEnterHazard",
+            "ModeSelectFocusHazardCard",
+            "ModeSelectSwitchToPermanentTab",
+            "NativeWaitForGame"
+        ]
+    },
+    "NativeWaitForGame": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "pre_delay": 0,
+        "post_delay": 0
+    },
+    "NativeEnterBlackSite": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "timeout": 180000,
+        "next": [
+            "BlackSiteCraftPageReady",
+            "[JumpBack]PopupDismissEscMenu",
+            "[JumpBack]PopupDismissObservationNotice",
+            "[JumpBack]ReadyRoomPressTab",
+            "[JumpBack]PopupDismissEventContinue",
+            "[JumpBack]ModeSelectConfirmEnterHazard",
+            "[JumpBack]ModeSelectEnterHazard",
+            "[JumpBack]ModeSelectFocusHazardCard",
+            "[JumpBack]ModeSelectSwitchToPermanentTab",
+            "[JumpBack]GamePreloadingWait",
+            "[JumpBack]BlackSiteClickUpgradeCraftTab",
+            "[JumpBack]BlackSiteClickTopTab"
+        ]
+    }
+}

@@ -268,6 +268,8 @@ class DashboardPage(ScrollArea):
         )
         self.account_hint.setWordWrap(True)
         account_layout.addWidget(self.account_hint)
+        self.btn_native_profile = PushButton("绑定当前本地账号", self.account_card)
+        account_layout.addWidget(self.btn_native_profile, 0, Qt.AlignmentFlag.AlignLeft)
         self.rotation_result = CaptionLabel(self.state.rotation_summary, self.account_card)
         self.rotation_result.setWordWrap(True)
         self.rotation_result.setVisible(bool(self.state.rotation_summary))
@@ -372,7 +374,7 @@ class DashboardPage(ScrollArea):
         self.combo_preview_interval.setToolTip("选择实时画面预览的自动刷新频率")
 
         self.btn_pv_refresh = TransparentToolButton(FluentIcon.SYNC, preview_card)
-        self.btn_pv_refresh.setToolTip("立即抓取当前云游戏画面")
+        self.btn_pv_refresh.setToolTip("立即抓取当前游戏画面")
 
         pv_hdr.addWidget(self.chk_auto_preview)
         pv_hdr.addWidget(self.combo_preview_interval)
@@ -434,6 +436,7 @@ class DashboardPage(ScrollArea):
         self.combo_account.currentIndexChanged.connect(self._on_account_changed)
         self.btn_rotate.clicked.connect(lambda: self._on_start_rotation(loop=False))
         self.btn_rotate_loop.clicked.connect(lambda: self._on_start_rotation(loop=True))
+        self.btn_native_profile.clicked.connect(self._edit_native_profile)
         self.btn_shell.clicked.connect(lambda: self.state.launch_cloud_shell())
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
         self.btn_exit_cloud.clicked.connect(lambda: self.state.start_maa_task("ExitCloudGameEntry", "退出云游戏"))
@@ -484,6 +487,19 @@ class DashboardPage(ScrollArea):
         mode = str(self.state.gui_settings.get("plan_mode", "profit"))
         count = self.state.qq_account_count
         self.account_card.setVisible(self.state.qq_slots_supported)
+        native = self.state.native_accounts
+        local_client = self.state.gui_settings.get("controller") == "native"
+        self.hero_sub.setText(
+            "本地客户端前台收菜 · 按账号完工时间轮换 · 满仓保护"
+            if local_client else "MaaFramework + WebView2 后台云游戏自动化 · 实时联机最高时薪制造 · 满仓保护（方案 A）"
+        )
+        self.btn_native_profile.setVisible(native)
+        self.btn_shell.setVisible(not local_client)
+        self.btn_exit_cloud.setVisible(not local_client)
+        self.account_hint.setText(
+            "逐个绑定本地启动器的选账号步骤和游戏 CN-UID，再点击轮换。轮换期间需要使用前台鼠标和键盘。"
+            if native else "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
+        )
         multiple_accounts = self.state.qq_slots_supported and count > 1
         self.btn_loop.setText("当前账号无人值守循环" if multiple_accounts else "启动无人值守循环")
         self.spin_account_count.blockSignals(True)
@@ -495,8 +511,10 @@ class DashboardPage(ScrollArea):
             self.combo_account.addItems([f"账号 {slot}" for slot in range(1, count + 1)])
         self.combo_account.setCurrentIndex(self.state.account_slot - 1)
         self.combo_account.blockSignals(False)
-        self.btn_rotate.setEnabled(multiple_accounts and not self.state.is_running)
-        self.btn_rotate_loop.setEnabled(multiple_accounts and not self.state.is_running)
+        self.btn_rotate.setEnabled((multiple_accounts or native) and not self.state.is_running)
+        self.btn_rotate_loop.setEnabled((multiple_accounts or native) and not self.state.is_running)
+        self.btn_enter.setEnabled(not self.state.is_running and not (native and count > 1))
+        self.btn_dry.setEnabled(not self.state.is_running and not (native and count > 1))
 
         self.combo_env.blockSignals(True)
         self.combo_env.setCurrentIndex(1 if env == "dev" else 0)
@@ -520,10 +538,10 @@ class DashboardPage(ScrollArea):
         self.combo_preview_interval.setEnabled(auto_pv)
         self.combo_preview_interval.blockSignals(False)
 
-        if self.state.is_release_mode:
-            ctrl = str(self.state.gui_settings.get("controller", "auto"))
-            badge_txt = f"v{self.state.app_version} · 本地客户端" if ctrl == "native" else f"v{self.state.app_version} · 后台云游戏"
-            self.env_badge.setText(badge_txt)
+        if self.state.is_release_mode or local_client:
+            prefix = f"v{self.state.app_version}" if self.state.is_release_mode else env.upper()
+            mode_label = "本地客户端 · 前台" if local_client else "后台云游戏"
+            self.env_badge.setText(f"{prefix} · {mode_label}")
             self.env_badge.setStyleSheet(
                 badge_stylesheet("rgba(16, 185, 129, 0.16)", "#34D399", "rgba(16, 185, 129, 0.35)")
             )
@@ -589,19 +607,26 @@ class DashboardPage(ScrollArea):
         task = "BlackSiteProfitCraftEntry" if is_profit else "BlackSiteAutoCraftEntry"
         self.state.start_maa_task(task, "仅识别状态 (Dry-Run)", dry_run=True)
 
+    def _edit_native_profile(self) -> None:
+        from gui.native_profiles import NativeProfileDialog
+
+        NativeProfileDialog(self.state.account_slot, self).exec()
+
     def _on_task_state_changed(self, running: bool, label: str) -> None:
         self.progress_bar.setVisible(running)
         self.btn_loop.setEnabled(not running)
         self.btn_once.setEnabled(not running)
-        self.btn_dry.setEnabled(not running)
-        self.btn_enter.setEnabled(not running)
+        manual = not running and not (self.state.native_accounts and self.state.qq_account_count > 1)
+        self.btn_dry.setEnabled(manual)
+        self.btn_enter.setEnabled(manual)
         self.btn_exit_cloud.setEnabled(not running)
         self.btn_stop.setEnabled(running and self.state.can_stop_task)
         self.btn_shell.setEnabled(not running)
         self.combo_env.setEnabled(not running)
         self.combo_account.setEnabled(not running)
         self.spin_account_count.setEnabled(not running)
-        rotation_available = not running and self.state.qq_slots_supported and self.state.qq_account_count > 1
+        self.btn_native_profile.setEnabled(not running)
+        rotation_available = not running and self.state.qq_slots_supported and (self.state.native_accounts or self.state.qq_account_count > 1)
         self.btn_rotate.setEnabled(rotation_available)
         self.btn_rotate_loop.setEnabled(rotation_available)
         self.combo_mode.setEnabled(not self.state.rotation_running)
