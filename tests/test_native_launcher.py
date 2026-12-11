@@ -22,6 +22,7 @@ def button(label: str) -> Image.Image:
 class NativeLauncherTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch("agent.native_client.game_process_running", return_value=False))
         self.exe = self.root / "wegame.exe"
         self.exe.touch()
         self.step = native.LauncherStep(self.exe, "TestLauncher", (1000, 600), (520, 80), button("Account 12345678"))
@@ -61,6 +62,15 @@ class NativeLauncherTests(unittest.TestCase):
             self.assertTrue(native._launcher_window(helper, shortcut))
         self.assertFalse(native._launcher_window(helper, self.root / "other" / "wegame.exe"))
         self.assertFalse(native._launcher_window(self.root / "browser.exe", self.exe))
+
+    def test_standalone_shortcut_and_its_own_webhelper_are_accepted(self) -> None:
+        standalone = self.root / "launcher" / "delta_force_launcher.exe"
+        helper = standalone.parent / "qbblinktrial" / "browser.exe"
+        shortcut = self.root / "三角洲行动.lnk"
+        with patch.object(native, "_shortcut_command", return_value=(standalone, "", standalone.parent)):
+            self.assertTrue(native._launcher_window(standalone, shortcut))
+            self.assertTrue(native._launcher_window(helper, shortcut))
+        self.assertFalse(native._launcher_window(self.root / "qbblinktrial" / "browser.exe", standalone))
 
     def test_saved_manifest_rejects_paths_outside_slot(self) -> None:
         self.save(1, self.profile.uid)
@@ -114,10 +124,10 @@ class NativeLauncherTests(unittest.TestCase):
         launch = self.enterContext(patch.object(native, "_start_launcher"))
         self.enterContext(patch.object(native, "_matching_windows", return_value=[]))
         self.enterContext(patch.object(native, "_physical_pixels", nullcontext))
-        with self.assertRaisesRegex(RuntimeError, "已有本地游戏"):
+        with self.assertRaisesRegex(RuntimeError, "尚未请求启动游戏"):
             native.launch_native_profile(self.profile, lambda: 42)
         launch.assert_not_called()
-        with self.assertRaisesRegex(RuntimeError, "未预期"):
+        with self.assertRaisesRegex(RuntimeError, "尚未请求启动游戏"):
             native.launch_native_profile(self.profile, Mock(side_effect=[None, 42]))
         launch.assert_called_once_with(self.exe)
         click.assert_not_called()

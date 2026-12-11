@@ -97,8 +97,7 @@ class SettingsPage(ScrollArea):
 
         self.native_background_card = SettingsRowCard(
             "本地后台收菜（实验）",
-            "到点即可在办公时轮换。先打开 WeGame，使用窗口或无边框模式，保持启动器和游戏窗口展开。"
-            "游戏启动时可能自行置前。", container,
+            "到点按绑定步骤启动游戏。窗口或无边框模式下，可用「检测当前游戏」验证后台截图和页面切换。", container,
         )
         self.sw_native_background = SwitchButton(self.native_background_card)
         self.sw_native_background.setAccessibleName("本地后台收菜")

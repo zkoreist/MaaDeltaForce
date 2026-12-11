@@ -15,6 +15,7 @@ from agent import native_launcher_replay as background
 
 class BackgroundLauncherTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("agent.native_client.game_process_running", return_value=False))
         self.frame = Image.new("RGB", (320, 240), "#242424")
         self.point = (150, 60)
         self.draw_button(self.point, "Change Account")
@@ -104,14 +105,16 @@ class BackgroundLauncherTests(unittest.TestCase):
                 self.post.assert_not_called()
                 mock.return_value = normal
 
-    def test_no_cold_start_and_no_foreground_fallback(self):
+    def test_cold_start_once_without_foreground_fallback(self):
         self.windows.return_value = []
         profile = launcher.NativeProfile("123456", self.step.exe, (self.step,))
         with (patch("agent.native_power.desktop_ready", return_value=True),
+              patch.object(launcher.time, "monotonic", side_effect=[0, 1, 42]),
               patch.object(launcher, "_start_launcher") as start,
-              self.assertRaisesRegex(RuntimeError, "先手动打开")):
+              self.assertRaisesRegex(RuntimeError, "后台启动器第 1 步")):
             launcher.launch_native_profile(profile, lambda: None, background=True)
-        start.assert_not_called()
+        start.assert_called_once_with(profile.launcher, background=True)
+        self.post.assert_not_called()
 
     def test_failed_mouse_release_is_not_retried(self):
         profile = launcher.NativeProfile("123456", self.step.exe, (self.step,))

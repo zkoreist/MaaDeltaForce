@@ -155,7 +155,10 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(status, AccountRunExit.FINISHED, output)
         self.assertIn(ROTATION_PLAN_PREFIX, output)
         self.assertTrue(self.tasker.post_task.call_args.args[1]["BlackSiteAutoCraftEntry"]["custom_action_param"]["native_background"])
-        self.launch.assert_called_once_with(self.profile, native_client.game_window, background=True)
+        focus = self.launch.call_args.kwargs["focus"]
+        self.launch.assert_called_once_with(self.profile, native_client.game_window, background=True, focus=focus)
+        self.bound.wait_for_background.assert_called_once_with(focus)
+        self.bound.fit_background_window.assert_called_once_with()
         self.bound.finish.assert_called_once_with(self.tasker, background=True)
         background.assert_called_once_with(self.bound)
         self.bound.require_foreground.assert_not_called()
@@ -169,6 +172,29 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(status, AccountRunExit.DESKTOP_UNAVAILABLE)
         self.assertNotIn(ROTATION_PLAN_PREFIX, output)
         self.launch.assert_not_called()
+
+    def test_unsupported_game_size_stops_before_craft_or_close(self):
+        self.bound.fit_background_window.side_effect = RuntimeError("游戏未保持 16:9")
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_background_controller, "NativeBackgroundController") as background):
+            status, output = self.invoke("--native-background")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        background.assert_not_called()
+        self.tasker.post_task.assert_not_called()
+        self.bound.finish.assert_not_called()
+
+    def test_unrequested_game_reported_by_launcher_is_not_resized_controlled_or_closed(self):
+        self.launch.side_effect = RuntimeError("本轮尚未请求启动游戏，已出现游戏进程")
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_background_controller, "NativeBackgroundController") as background):
+            status, output = self.invoke("--native-background")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
+        native_client.NativeClient.assert_not_called()
+        self.bound.fit_background_window.assert_not_called()
+        background.assert_not_called()
+        self.tasker.post_task.assert_not_called()
+        self.bound.finish.assert_not_called()
 
     def test_background_running_job_stops_if_window_is_minimized(self):
         self.tasker.post_task.side_effect = None
@@ -254,6 +280,8 @@ class NativeClientExitTests(unittest.TestCase):
         self.game.pid = 123
         self.game.process = Mock()
         self.game._foreground_lost = False
+        self.game._launch_focus = None
+        self.game._managed_client_size = None
         self.game.background_error = ""
         self.post = self.enterContext(patch.object(native_client.win32gui, "PostMessage"))
         self.window = self.enterContext(patch.object(native_client, "game_window", return_value=42))

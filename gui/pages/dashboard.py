@@ -510,7 +510,7 @@ class DashboardPage(ScrollArea):
         self.btn_exit_cloud.setVisible(not local_client)
         hint = "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
         if background:
-            hint = "打开 WeGame，保持窗口展开，可切回办公应用。到点按绑定账号的完工时间轮换，锁屏时等待解锁。"
+            hint = "每个 QQ 首次绑定一次启动步骤。到点自动打开启动器并轮换，锁屏时等待解锁。"
             if self.state.gui_settings.get("native_sleep_between_visits") is True:
                 hint += " 已开启定时唤醒。"
         elif native:

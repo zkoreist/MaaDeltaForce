@@ -13,6 +13,7 @@ from PIL import Image
 
 from agent import native_launcher as launcher
 from agent.native_background import capture_background_client
+from agent.native_focus import LaunchFocus
 from agent.native_power import desktop_ready
 
 
@@ -35,11 +36,14 @@ def _target_at(hwnd: int, point: tuple[int, int]) -> tuple[int, int]:
     return target, win32api.MAKELONG(x, y)
 
 
-def _guard(hwnd: int, step: launcher.LauncherStep) -> None:
+def _guard(hwnd: int, step: launcher.LauncherStep, focus: LaunchFocus | None) -> None:
     if not desktop_ready():
         raise RuntimeError("本地桌面已锁定或断开，后台启动器已停止")
     if launcher._matching_windows(step) != [hwnd] or win32gui.IsIconic(hwnd):
         raise RuntimeError("后台启动器窗口已变化或最小化")
+    if focus is not None:
+        focus.check_target(hwnd, launcher=True)
+        return
     foreground = win32gui.GetForegroundWindow()
     if not foreground:
         raise RuntimeError("无法确认当前办公窗口，后台轮换已暂停")
@@ -59,7 +63,8 @@ def _changed(old: Image.Image, new: Image.Image, box: tuple[int, int, int, int])
 
 
 class BackgroundLauncherReplay:
-    def __init__(self):
+    def __init__(self, focus: LaunchFocus | None = None):
+        self.focus = focus
         self.before: dict[int, Image.Image] | None = None
         self.last_hwnd = 0
         self.last_box = (0, 0, 0, 0)
@@ -80,7 +85,7 @@ class BackgroundLauncherReplay:
         if len(windows) != 1:
             raise RuntimeError("存在多个与校准匹配的启动器窗口，无法确定后台目标")
         hwnd = windows[0]
-        _guard(hwnd, step)
+        _guard(hwnd, step, self.focus)
         launcher._ensure_input_allowed(hwnd)
         frame = capture_background_client(hwnd)
         w, h = frame.size
@@ -115,7 +120,7 @@ class BackgroundLauncherReplay:
         for y, box in candidates:
             # Calibration can include a hover highlight. Ask only the matched
             # child control to hover and verify its own printed pixels again.
-            _guard(hwnd, step)
+            _guard(hwnd, step, self.focus)
             target, pos = _target_at(hwnd, (x, y))
             win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, pos)
             time.sleep(0.15)
@@ -128,7 +133,7 @@ class BackgroundLauncherReplay:
         point, box = matches[0]
         if not self._advanced(hwnd, frame, box):
             return False
-        _guard(hwnd, step)
+        _guard(hwnd, step, self.focus)
         target, pos = _target_at(hwnd, point)
         win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, pos)
         time.sleep(0.15)
@@ -145,11 +150,13 @@ class BackgroundLauncherReplay:
             for other in others:
                 if other != hwnd:
                     before[other] = capture_background_client(other)
-        if game_window():
-            raise RuntimeError("后台启动器操作结束前已出现游戏窗口")
-        _guard(hwnd, step)
+        _guard(hwnd, step, self.focus)
         if _target_at(hwnd, point) != (target, pos):
             return False
+        if self.focus:
+            self.focus.before_transition(hwnd)
+        if game_window():
+            raise RuntimeError("后台启动器操作结束前已出现游戏窗口")
         win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
         win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, pos)
         self.before, self.last_hwnd, self.last_box = before, hwnd, box

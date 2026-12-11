@@ -28,6 +28,7 @@ ACCOUNT_ROW_SIZE = (128, 24)
 MAX_STEPS = 24
 STEP_TIMEOUT = 40
 GAME_START_TIMEOUT = 150
+DIRECT_START_GRACE = 45
 ADMIN_GUIDANCE = ("请先退出 MaaDeltaForce，再右键本项目的 start_gui.bat（便携版为 DeltaForceMaa.exe），"
                   "选择“以管理员身份运行”并确认 Windows 提示，然后重新开始轮换。")
 
@@ -41,6 +42,7 @@ class LauncherStep:
     image: Image.Image
     account_row: bool = False
     login_entry: bool = False
+    direct_after: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,11 @@ class NativeProfile:
     uid: str
     launcher: Path
     steps: tuple[LauncherStep, ...]
+    wegame_direct: bool = False
+
+
+class _GameStarting(Exception):
+    """An already requested game started while checking a library fallback control."""
 
 
 def native_profile_dir(slot: int, root: Path = PROJECT_ROOT) -> Path:
@@ -62,11 +69,24 @@ def _launcher_path(launcher: str | Path) -> Path:
     return path.resolve()
 
 
-def _validate_profile(uid: str, launcher: str | Path, steps: Sequence[LauncherStep]) -> NativeProfile:
+def _validate_profile(uid: str, launcher: str | Path, steps: Sequence[LauncherStep],
+                      *, wegame_direct: bool = False) -> NativeProfile:
     if not re.fullmatch(r"[0-9]{5,24}", uid):
         raise ValueError("请填写游戏中显示的完整数字 UID（5–24 位）")
     if not 1 <= len(steps) <= MAX_STEPS:
         raise ValueError(f"请录制 1–{MAX_STEPS} 个启动器操作")
+    launcher = _launcher_path(launcher)
+    if type(wegame_direct) is not bool:
+        raise ValueError("无效的 WeGame 直启设置")
+    if wegame_direct:
+        from agent.wegame_entry import resolve_wegame_launcher
+        resolve_wegame_launcher(launcher)
+        login = _direct_login_index(steps)
+        if (steps[login].account_row or not any(s.account_row for s in steps[:login])
+                or any(s.account_row or s.login_entry for s in steps[login + 1:])):
+            raise ValueError("WeGame 直启需要依次录制目标 QQ 账号行和登录按钮")
+    elif any(s.direct_after for s in steps):
+        raise ValueError("普通启动模式不能设置直启点")
     _entry_points(steps)
     for step in steps:
         if not step.exe.is_absolute() or step.exe.suffix.lower() != ".exe" or not step.window_class:
@@ -78,7 +98,7 @@ def _validate_profile(uid: str, launcher: str | Path, steps: Sequence[LauncherSt
             raise ValueError("启动器步骤指向的坐标超出窗口范围")
         if step.image.size != size or not _distinctive(step.image):
             raise ValueError("按钮截图缺少可辨识的内容，请指向可见文字或图标重新录制")
-    return NativeProfile(uid, _launcher_path(launcher), tuple(steps))
+    return NativeProfile(uid, launcher, tuple(steps), wegame_direct)
 
 
 def _entry_points(steps: Sequence[LauncherStep]) -> tuple[int, ...]:
@@ -91,6 +111,13 @@ def _entry_points(steps: Sequence[LauncherStep]) -> tuple[int, ...]:
     if not any(step.account_row for step in steps[index:]):
         raise ValueError("登录页起点或其后必须包含明确标记的账号列表项")
     return (0, index) if index else (0,)
+
+
+def _direct_login_index(steps: Sequence[LauncherStep]) -> int:
+    marked = [i for i, step in enumerate(steps) if step.direct_after]
+    if len(marked) > 1:
+        raise ValueError("每个账号只能设置一个直启点")
+    return marked[0] if marked else len(steps) - 1
 
 
 def _distinctive(image: Image.Image) -> bool:
@@ -121,8 +148,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 def save_native_profile(slot: int, uid: str, launcher: str | Path, steps: Sequence[LauncherStep],
-                        root: Path = PROJECT_ROOT) -> NativeProfile:
-    profile = _validate_profile(uid.strip(), launcher, steps)
+                        root: Path = PROJECT_ROOT, *, wegame_direct: bool = False) -> NativeProfile:
+    profile = _validate_profile(uid.strip(), launcher, steps, wegame_direct=wegame_direct)
     folder = native_profile_dir(slot, root)
     folder.mkdir(parents=True, exist_ok=True)
     with _profile_lock(folder):
@@ -138,7 +165,13 @@ def save_native_profile(slot: int, uid: str, launcher: str | Path, steps: Sequen
             rows.append({"exe": str(step.exe), "window_class": step.window_class, "client_size": step.client_size,
                          "point": step.point, "image": name, "account_row": step.account_row,
                          "login_entry": step.login_entry})
-        payload = {"version": 1, "uid": profile.uid, "launcher": str(profile.launcher), "steps": rows}
+            if step.direct_after:
+                rows[-1]["direct_after"] = True
+        # Older runners interpret the last recorded step as a game launch.
+        payload = {"version": 2 if wegame_direct else 1, "uid": profile.uid,
+                   "launcher": str(profile.launcher), "steps": rows}
+        if wegame_direct:
+            payload["wegame_direct"] = True
         _atomic_write(folder / "profile.json", json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
         for path in folder.glob("*.png"):
             if re.fullmatch(r"[0-9a-f]{64}\.png", path.name) and path.name not in used:
@@ -160,14 +193,20 @@ def load_native_profile(slot: int, root: Path = PROJECT_ROOT) -> NativeProfile:
     with _profile_lock(folder):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if data["version"] != 1 or not isinstance(data["steps"], list) or not 1 <= len(data["steps"]) <= MAX_STEPS:
+            version = data["version"]
+            if (type(version) is not int or version not in (1, 2)
+                    or not isinstance(data["steps"], list) or not 1 <= len(data["steps"]) <= MAX_STEPS):
                 raise ValueError("启动器配置版本或步骤数量无效")
+            direct = data.get("wegame_direct", False)
+            if type(direct) is not bool or direct != (version == 2):
+                raise ValueError("启动器配置版本与直启选项不匹配")
             steps = []
             for row in data["steps"]:
                 name = row["image"]
                 account_row = row.get("account_row", False)
                 login_entry = row.get("login_entry", False)
-                if type(account_row) is not bool or type(login_entry) is not bool:
+                direct_after = row.get("direct_after", False)
+                if any(type(flag) is not bool for flag in (account_row, login_entry, direct_after)):
                     raise ValueError("账号行或登录页起点标记无效")
                 size = ACCOUNT_ROW_SIZE if account_row else PATCH_SIZE
                 if not re.fullmatch(r"[0-9a-f]{64}\.png", name):
@@ -177,8 +216,8 @@ def load_native_profile(slot: int, root: Path = PROJECT_ROOT) -> NativeProfile:
                         raise ValueError("无效的启动器按钮截图")
                     image = source.convert("RGB")
                 steps.append(LauncherStep(Path(row["exe"]), row["window_class"], _pair(row["client_size"]),
-                                          _pair(row["point"]), image, account_row, login_entry))
-            return _validate_profile(data["uid"], data["launcher"], steps)
+                                          _pair(row["point"]), image, account_row, login_entry, direct_after))
+            return _validate_profile(data["uid"], data["launcher"], steps, wegame_direct=direct)
         except (AttributeError, KeyError, TypeError, OSError, ValueError) as exc:
             raise ValueError(f"账号 {slot} 的本地启动器配置无法使用：{exc}") from exc
 
@@ -241,11 +280,14 @@ def _wegame_webhelper(exe: Path) -> bool:
 
 def _launcher_window(exe: Path, launcher: Path) -> bool:
     name, parent = exe.name.lower(), exe.parent.name.lower()
-    if exe == launcher:
+    target = _shortcut_command(launcher)[0] if launcher.suffix.lower() == ".lnk" else launcher
+    if exe == target.resolve():
         return True
     if _wegame_webhelper(exe):
-        target = _shortcut_command(launcher)[0] if launcher.suffix.lower() == ".lnk" else launcher
-        return target.name.lower() == "wegame.exe" and target.resolve().parent == exe.parent.parent
+        # Both the standalone Tencent launcher and WeGame host native controls
+        # in their own qbblink WebHelper. They are separate installations.
+        return (target.name.lower() in {"wegame.exe", "delta_force_launcher.exe"}
+                and target.resolve().parent == exe.parent.parent)
     return (name == "wegame.exe" or (name == "launcher.exe" and parent == "wegamelauncher")
             or (name == "client.exe" and parent == "tcls"))
 
@@ -488,9 +530,15 @@ def _shortcut_command(path: Path) -> tuple[Path, str, Path]:
     return exe, link.GetArguments(), Path(workdir) if workdir else exe.parent
 
 
-def _start_launcher(path: Path) -> None:
+def _start_launcher(path: Path, *, background: bool = False) -> None:
     import pywintypes
 
+    options = {}
+    if background:
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = 4  # SW_SHOWNOACTIVATE
+        options["startupinfo"] = startup
     try:
         if path.suffix.lower() == ".lnk":
             # ShellExecute on a link can open a UAC prompt. CreateProcess reports
@@ -499,9 +547,9 @@ def _start_launcher(path: Path) -> None:
             command = subprocess.list2cmdline([str(exe)])
             if arguments:
                 command += " " + arguments
-            subprocess.Popen(command, executable=str(exe), cwd=workdir)
+            subprocess.Popen(command, executable=str(exe), cwd=workdir, **options)
         else:
-            subprocess.Popen([str(path)], cwd=path.parent)
+            subprocess.Popen([str(path)], cwd=path.parent, **options)
     except (OSError, pywintypes.com_error) as exc:
         code = getattr(exc, "winerror", None)
         if isinstance(exc, pywintypes.com_error) and exc.hresult & 0xffff0000 == 0x80070000:
@@ -515,12 +563,106 @@ def _start_launcher(path: Path) -> None:
         raise
 
 
+def _wegame_library_window(wegame: Path, login_step: LauncherStep) -> int | None:
+    """Wait for the login dialog to leave and the installed WeGame library to appear."""
+    import pywintypes
+    import win32gui
+
+    if _matching_windows(login_step):
+        return None
+    matches = []
+
+    def visit(hwnd, _):
+        if (win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) == "WeGame"
+                and win32gui.GetClassName(hwnd) == "CefTopWindow"):
+            try:
+                exe = _window_exe(hwnd)
+                if _wegame_webhelper(exe) and _launcher_window(exe, wegame):
+                    matches.append(hwnd)
+            except (OSError, pywintypes.error):
+                pass
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _wait_for_game(game_window: Callable[[], int | None], timeout: int = GAME_START_TIMEOUT) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        hwnd = game_window()
+        if hwnd:
+            return hwnd
+        time.sleep(0.5)
+    raise RuntimeError("等待本地游戏窗口超时，请检查启动器是否需要登录或更新")
+
+
+def _check_launch_ownership(game_window: Callable[[], int | None], *, requested: bool) -> None:
+    from agent.native_client import game_process_running
+
+    if game_window() or game_process_running():
+        if requested:
+            raise _GameStarting
+        raise RuntimeError("本轮尚未请求启动游戏，已出现游戏进程，已保留现场并暂停轮换")
+
+
+def _direct_or_library(profile: NativeProfile, login: int, game_window: Callable[[], int | None],
+                       background: bool, focus) -> tuple[int | None, bool]:
+    """Return the game HWND and whether WeGame received this visit's launch request."""
+    from agent.native_client import game_process_running
+    from agent.wegame_entry import launch_wegame_game, resolve_wegame_launcher
+
+    wegame = resolve_wegame_launcher(profile.launcher)
+    fallback = login + 1 < len(profile.steps)
+    deadline = time.monotonic() + STEP_TIMEOUT
+    previous_library = None
+    while time.monotonic() < deadline:
+        _check_launch_ownership(game_window, requested=False)
+        library = _wegame_library_window(wegame, profile.steps[login])
+        if library and library == previous_library:
+            break
+        previous_library = library
+        time.sleep(0.35)
+    else:
+        if (fallback and not _matching_windows(profile.steps[login])
+                and len(_matching_windows(profile.steps[login + 1])) == 1):
+            print("[本地启动] 使用已录制的游戏库入口继续确认按钮", flush=True)
+            return None, False
+        raise RuntimeError("未确认 QQ 登录完成及 WeGame 游戏库就绪，已停止直启")
+    if focus is not None:
+        focus.check_target(library, launcher=True)
+        focus.before_transition(library)
+    _check_launch_ownership(game_window, requested=False)
+    try:
+        launch_wegame_game(wegame, background=background)
+    except OSError:
+        if not fallback:
+            raise
+        print("[本地启动] WeGame 启动请求未发出，继续已录制的游戏库步骤", flush=True)
+        return None, False
+    print("[本地启动] 已向 WeGame 请求启动三角洲行动，正在检查客户端", flush=True)
+    if not fallback:
+        return _wait_for_game(game_window), True
+    deadline = time.monotonic() + DIRECT_START_GRACE
+    while time.monotonic() < deadline:
+        hwnd = game_window()
+        if hwnd:
+            return hwnd, True
+        if game_process_running():
+            return _wait_for_game(game_window), True
+        time.sleep(0.5)
+    print("[本地启动] 尚未检测到游戏进程，继续已录制的游戏库步骤", flush=True)
+    return None, True
+
+
 def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int | None], *,
-                          shared_desktop: bool = False, background: bool = False) -> int:
+                          shared_desktop: bool = False, background: bool = False, focus=None) -> int:
     """Launch through the calibrated UI. The caller must verify the in-game UID before crafting."""
     import pywintypes
 
     def checked_game_window() -> int | None:
+        if focus is not None:
+            focus.observe_previous_window()
         if shared_desktop or background:
             from agent.native_power import desktop_ready
             if not desktop_ready():
@@ -546,43 +688,73 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
         raise RuntimeError("其他应用已在前台，已停止操作启动器。请检查游戏状态，然后重新开始循环")
 
     click_if_matches = partial(_click_if_matches, can_activate=can_activate) if shared_desktop else _click_if_matches
-    if checked_game_window():
-        raise RuntimeError("已有本地游戏窗口，请先退出，避免接管其他账号")
+    _check_launch_ownership(checked_game_window, requested=False)
     if any(not _launcher_window(step.exe, profile.launcher) for step in profile.steps):
         raise ValueError("配置包含其他应用的窗口，请重新录制启动器")
     starts = _entry_points(profile.steps)
+    direct_login = _direct_login_index(profile.steps) if profile.wegame_direct else None
+
     replay = None
     if background:
         from agent.native_launcher_replay import BackgroundLauncherReplay
-        replay = BackgroundLauncherReplay()
+        replay = BackgroundLauncherReplay(focus) if focus is not None else BackgroundLauncherReplay()
+    account_selected = False
+    request_sent = False
+
+    def check_before_click() -> None:
+        _check_launch_ownership(checked_game_window, requested=request_sent)
+
     with _physical_pixels():
-        if not any(_matching_windows(profile.steps[i]) for i in starts):
+        initial = {hwnd for i in starts for hwnd in _matching_windows(profile.steps[i])}
+        if not initial:
             if background:
-                raise RuntimeError("请先手动打开 WeGame 并停留在已校准的起始页，后台模式只复用已打开的启动器")
-            _start_launcher(profile.launcher)
+                if focus is not None:
+                    focus.before_transition()
+                _start_launcher(profile.launcher, background=True)
+            else:
+                _start_launcher(profile.launcher)
+        elif background and len(initial) == 1:
+            import win32con
+            import win32gui
+            hwnd = next(iter(initial))
+            if win32gui.IsIconic(hwnd):
+                if focus is not None:
+                    focus.before_transition()
+                win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
         index = 0
         while index < len(profile.steps):
             candidates = starts if index == 0 else (index,)
             deadline = time.monotonic() + STEP_TIMEOUT
             while time.monotonic() < deadline:
-                if checked_game_window():
-                    raise RuntimeError("已出现未预期的游戏窗口，已停止操作启动器")
+                try:
+                    check_before_click()
+                except _GameStarting:
+                    return _wait_for_game(checked_game_window)
                 clicked = None
                 for i in candidates:
                     try:
                         if replay is not None:
                             next_step = profile.steps[i + 1] if i + 1 < len(profile.steps) else None
-                            matched = replay.click(profile.steps[i], next_step, checked_game_window)
+                            matched = replay.click(profile.steps[i], next_step, check_before_click)
                         else:
-                            matched = click_if_matches(profile.steps[i], checked_game_window)
+                            matched = click_if_matches(profile.steps[i], check_before_click)
                         if matched:
                             clicked = i
                             break
+                    except _GameStarting:
+                        return _wait_for_game(checked_game_window)
                     except pywintypes.error as exc:
                         if background:
                             raise RuntimeError(f"后台启动器第 {i + 1} 步读取窗口或投递消息失败，已暂停轮换") from exc
                         continue
                 if clicked is not None:
+                    account_selected |= profile.steps[clicked].account_row
+                    if clicked == direct_login:
+                        if not account_selected:
+                            raise RuntimeError("本轮未核对目标 QQ 的账号行，已停止直启")
+                        hwnd, request_sent = _direct_or_library(profile, clicked, checked_game_window, background, focus)
+                        if hwnd:
+                            return hwnd
                     index = clicked + 1
                     break
                 time.sleep(0.35)
@@ -592,10 +764,4 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                     raise RuntimeError(f"后台启动器第 {labels} 步未确认画面变化或按钮未匹配，已暂停轮换")
                 raise RuntimeError(f"启动器第 {labels} 步未匹配，请检查登录状态、遮挡和已校准的按钮")
             time.sleep(0.35)
-        deadline = time.monotonic() + GAME_START_TIMEOUT
-        while time.monotonic() < deadline:
-            hwnd = checked_game_window()
-            if hwnd:
-                return hwnd
-            time.sleep(0.5)
-    raise RuntimeError("等待本地游戏窗口超时，请检查启动器是否需要扫码、更新或手动确认")
+        return _wait_for_game(checked_game_window)

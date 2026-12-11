@@ -63,6 +63,8 @@ class BackgroundProbeNavigationTests(unittest.TestCase):
         for foreground in (17, None):
             game = object.__new__(probe.NativeClient)
             game.pid = 17
+            game._launch_focus = None
+            game._managed_client_size = None
             game.background_error = ""
             with (self.subTest(foreground=foreground), patch.object(probe, "exclusive_native_rotation"),
                   patch.object(probe, "game_window", return_value=88),

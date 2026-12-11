@@ -552,7 +552,10 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
             if args.native_sleep_between_visits:
                 resources.enter_context(keep_awake_for_visit())
             if args.native_background:
-                hwnd = launch_native_profile(profile, game_window, background=True)
+                from agent.native_focus import LaunchFocus
+
+                launch_focus = LaunchFocus()
+                hwnd = launch_native_profile(profile, game_window, background=True, focus=launch_focus)
             else:
                 hwnd = launch_native_profile(profile, game_window, shared_desktop=True)
         else:
@@ -562,7 +565,8 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         resources.callback(native_client.release)
         orchestrator.native_uid = profile.uid
         if args.native_background:
-            native_client.wait_for_background()
+            native_client.wait_for_background(launch_focus)
+            native_client.fit_background_window()
             visit_guard = native_client.require_background
         elif args.native_sleep_between_visits:
             native_client.wait_for_foreground()

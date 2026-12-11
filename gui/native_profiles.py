@@ -10,11 +10,12 @@ from PySide6.QtWidgets import (
     QFileDialog, QGridLayout, QHBoxLayout, QListWidgetItem, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CheckBox, FluentIcon, LineEdit, ListWidget, MessageBoxBase, PushButton,
-    ScrollArea, SimpleCardWidget, StrongBodyLabel, SubtitleLabel, TransparentToolButton, qconfig,
+    Action, BodyLabel, CaptionLabel, CheckBox, FluentIcon, LineEdit, ListWidget, MessageBoxBase, PushButton,
+    RoundMenu, ScrollArea, SimpleCardWidget, StrongBodyLabel, SubtitleLabel, TransparentToolButton, qconfig,
 )
 
 from agent.native_launcher import MAX_STEPS, LauncherStep, capture_launcher_step, load_native_profile, save_native_profile
+from agent.wegame_entry import discover_game_launchers, resolve_wegame_launcher
 from gui.theme import surface_palette
 
 
@@ -43,6 +44,8 @@ class NativeProfileDialog(MessageBoxBase):
         super().__init__(parent.window())
         self.slot = slot
         self.steps: list[LauncherStep] = []
+        self._direct_path_error = ""
+        self._game_launchers = discover_game_launchers()
         self.setWindowTitle(f"绑定本地账号 {slot}")
         self.viewLayout.setContentsMargins(24, 20, 24, 14)
         self.viewLayout.addWidget(SubtitleLabel(self.windowTitle(), self.widget))
@@ -70,6 +73,7 @@ class NativeProfileDialog(MessageBoxBase):
         self.launcher_path.setPlaceholderText("官方启动器 .exe 或游戏快捷方式 .lnk")
         self.browse = PushButton(FluentIcon.FOLDER, "浏览", body)
         self.browse.clicked.connect(self._choose_launcher)
+        self._entry_menu = self._launcher_menu() if self._game_launchers else None
         launcher_label = BodyLabel("启动入口", body)
         launcher_label.setBuddy(self.launcher_path)
         form.addWidget(launcher_label, 0, 0)
@@ -83,6 +87,9 @@ class NativeProfileDialog(MessageBoxBase):
         form.addWidget(uid_label, 1, 0)
         form.addWidget(self.uid, 1, 1, 1, 2)
         layout.addLayout(form)
+        self.wegame_direct = CheckBox("通过 WeGame 直启《三角洲行动》", body)
+        self.wegame_direct.setToolTip("轮换时先切换到本槽位的 QQ，再调用游戏启动入口。")
+        layout.addWidget(self.wegame_direct)
         layout.addSpacing(4)
 
         heading = QHBoxLayout()
@@ -95,10 +102,7 @@ class NativeProfileDialog(MessageBoxBase):
         self.record_button.toggled.connect(self._toggle_recording)
         heading.addWidget(self.record_button)
         layout.addLayout(heading)
-        self.instructions = CaptionLabel(
-            "从游戏库的切号入口开始。鼠标指向按钮按 F8，指向目标 QQ 的账号行按 Shift+F8。"
-            "记录后手动点击，直到游戏启动。避开密码、验证码和二维码。", body,
-        )
+        self.instructions = CaptionLabel(body)
         self.instructions.setWordWrap(True)
         layout.addWidget(self.instructions)
         self.next_account_row = CheckBox("下一步是账号列表项", body)
@@ -123,6 +127,9 @@ class NativeProfileDialog(MessageBoxBase):
         self.login_entry_button = PushButton(FluentIcon.FLAG, "设为登录页起点", body)
         self.login_entry_button.clicked.connect(self._toggle_login_entry)
         row.addWidget(self.login_entry_button)
+        self.direct_button = PushButton(FluentIcon.PLAY, "标为直启点", body)
+        self.direct_button.clicked.connect(self._toggle_direct_after)
+        row.addWidget(self.direct_button)
         row.addStretch()
         self.undo_button = TransparentToolButton(FluentIcon.RETURN, body)
         self.undo_button.setToolTip("撤销末步")
@@ -150,14 +157,17 @@ class NativeProfileDialog(MessageBoxBase):
         self._key_poll.setInterval(30)
         self._key_poll.timeout.connect(self._poll_f8)
         self._f8_down = False
-        self.launcher_path.textChanged.connect(self._sync_buttons)
+        self.launcher_path.textChanged.connect(self._check_launcher)
+        self.wegame_direct.toggled.connect(self._sync_launch_mode)
         self.uid.textChanged.connect(self._sync_buttons)
         self.step_list.currentRowChanged.connect(self._sync_buttons)
 
         try:
             profile = load_native_profile(slot)
         except FileNotFoundError:
-            self.launcher_path.setText(_installed_wegame())
+            standalone = next((path for path in self._game_launchers
+                               if path.name.lower() == "delta_force_launcher.exe"), None)
+            self.launcher_path.setText(str(standalone) if standalone else _installed_wegame())
         except (ValueError, OSError) as exc:
             self._set_message(f"原配置无法读取。重新校准后可保存。{exc}")
         else:
@@ -165,7 +175,8 @@ class NativeProfileDialog(MessageBoxBase):
             self.uid.setText(profile.uid)
             for step in profile.steps:
                 self._append_step(step)
-        self._sync_buttons()
+            self.wegame_direct.setChecked(profile.wegame_direct)
+        self._sync_launch_mode()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -181,6 +192,26 @@ class NativeProfileDialog(MessageBoxBase):
         self.message.setVisible(bool(text))
 
     def _choose_launcher(self) -> None:
+        if self._entry_menu and not self.wegame_direct.isChecked():
+            self._entry_menu.exec(self.browse.mapToGlobal(self.browse.rect().bottomLeft()))
+            return
+        self._browse_launcher_file()
+
+    def _launcher_menu(self) -> RoundMenu:
+        menu = RoundMenu(parent=self.browse)
+        for path in self._game_launchers:
+            label = "三角洲独立启动器" if path.name.lower() == "delta_force_launcher.exe" else "三角洲 WeGame 游戏启动器"
+            action = Action(FluentIcon.PLAY, f"{label}（{path.drive}）", menu)
+            action.setToolTip(str(path))
+            action.triggered.connect(lambda _checked=False, path=path: self.launcher_path.setText(str(path)))
+            menu.addAction(action)
+        menu.addSeparator()
+        action = Action(FluentIcon.FOLDER, "浏览其他启动器或快捷方式…", menu)
+        action.triggered.connect(self._browse_launcher_file)
+        menu.addAction(action)
+        return menu
+
+    def _browse_launcher_file(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
             self, "选择官方启动器或快捷方式", self.launcher_path.text(),
             "启动入口 (*.exe *.lnk)", options=QFileDialog.Option.DontResolveSymlinks,
@@ -188,12 +219,64 @@ class NativeProfileDialog(MessageBoxBase):
         if filename:
             self.launcher_path.setText(filename)
 
+    def _sync_launch_mode(self) -> None:
+        direct = self.wegame_direct.isChecked()
+        self.browse.setText("选择入口" if self._game_launchers and not direct else "浏览")
+        self.direct_button.setVisible(direct)
+        if direct:
+            self.launcher_path.setPlaceholderText("WeGame.exe 或指向它的快捷方式 .lnk")
+            self.instructions.setText(
+                "用 F8 记录按钮，用 Shift+F8 记录目标 QQ 行。录完后选中「快捷安全登录」步骤，点「标为直启点」。"
+                "建议一并录下游戏库左侧的《三角洲行动》和「启动游戏」，直启超时会自动执行这两步。"
+            )
+        else:
+            self.launcher_path.setPlaceholderText("官方启动器 .exe 或游戏快捷方式 .lnk")
+            self.instructions.setText(
+                "从启动器的切号入口开始。鼠标指向按钮按 F8，指向目标 QQ 的账号行按 Shift+F8。"
+                "记录后手动点击，直到游戏启动。轮换时会自动回放全部步骤。避开密码、验证码和二维码。"
+            )
+        self._check_launcher()
+
+    def _check_launcher(self) -> None:
+        self._direct_path_error = ""
+        if self.wegame_direct.isChecked():
+            try:
+                resolve_wegame_launcher(Path(self.launcher_path.text().strip()))
+            except (ValueError, OSError) as exc:
+                self._direct_path_error = str(exc)
+        self._sync_buttons()
+
     def _sync_buttons(self) -> None:
         recording = self.record_button.isChecked()
         self.step_count.setText(f"{len(self.steps)} / {MAX_STEPS}")
         self.step_view.setCurrentWidget(self.step_list if self.steps else self.empty_hint)
-        self.login_hint.setVisible(bool(self.steps))
-        self.record_button.setEnabled(recording or len(self.steps) < MAX_STEPS)
+        direct = self.wegame_direct.isChecked()
+        direct_at = next((i for i, step in enumerate(self.steps) if step.direct_after), len(self.steps) - 1)
+        login_steps = self.steps[:direct_at + 1] if direct else self.steps
+        has_login_account = any(step.account_row for step in login_steps)
+        fallback_has_account = any(step.account_row or step.login_entry for step in self.steps[direct_at + 1:])
+        for index, step in enumerate(self.steps):
+            label = self._step_text(index + 1, step)
+            if direct and index == direct_at and not step.account_row:
+                label += "　〔直启点〕" if step.direct_after else "　〔末步直启〕"
+            elif direct and index > direct_at:
+                label += "　〔后备〕"
+            self.step_list.item(index).setText(label)
+        hint = "如果 WeGame 直接打开登录页，选中该页的第一步并设为起点。该步或后续步骤须包含目标账号行。"
+        if direct and self._direct_path_error:
+            hint = self._direct_path_error
+        elif direct and not has_login_account:
+            hint = "打开账号列表，指向本槽位的 QQ，按 Shift+F8 记录账号行。"
+        elif direct and self.steps[direct_at].account_row:
+            hint = "选中目标 QQ 后，指向「快捷安全登录」按 F8，记录最后的登录按钮。"
+        elif direct and fallback_has_account:
+            hint = "直启点之后只可录制进入游戏的按钮。请把登录页起点和目标 QQ 行放在直启点之前。"
+        elif direct and direct_at == len(self.steps) - 1:
+            hint = "当前在最后一步后直启。需要自动后备时，继续录制游戏库步骤，再把快捷登录按钮标为直启点。"
+        self.login_hint.setText(hint)
+        self.login_hint.setVisible(direct or bool(self.steps))
+        self.record_button.setEnabled(recording or (len(self.steps) < MAX_STEPS and not self._direct_path_error))
+        self.wegame_direct.setEnabled(not recording)
         self.browse.setEnabled(not recording)
         self.undo_button.setEnabled(bool(self.steps) and not recording)
         self.clear_button.setEnabled(bool(self.steps) and not recording)
@@ -201,14 +284,21 @@ class NativeProfileDialog(MessageBoxBase):
         selected = 0 <= row < len(self.steps)
         marked = selected and self.steps[row].login_entry
         self.login_entry_button.setEnabled(
-            not recording and selected and (marked or any(step.account_row for step in self.steps[row:]))
+            not recording and selected and (marked or any(step.account_row for step in login_steps[row:]))
         )
         self.login_entry_button.setText("取消登录页起点" if marked else "设为登录页起点")
+        direct_marked = selected and self.steps[row].direct_after
+        can_mark = selected and not self.steps[row].account_row and any(step.account_row for step in self.steps[:row])
+        self.direct_button.setEnabled(direct and not recording and (direct_marked or can_mark))
+        self.direct_button.setText("取消直启点" if direct_marked else "标为直启点")
         entry = next((i for i, step in enumerate(self.steps) if step.login_entry), None)
-        valid_entry = entry is None or any(step.account_row for step in self.steps[entry:])
+        valid_entry = entry is None or any(step.account_row for step in login_steps[entry:])
+        valid_direct = not direct or (
+            not self._direct_path_error and has_login_account and not self.steps[direct_at].account_row and not fallback_has_account
+        )
         self.yesButton.setEnabled(
             bool(self.steps and self.launcher_path.text().strip()) and self.uid.hasAcceptableInput()
-            and valid_entry and not recording
+            and valid_entry and valid_direct and not recording
         )
         entry_warning = "请在登录页起点之后录制目标账号行，或取消该起点。"
         if not valid_entry:
@@ -284,13 +374,20 @@ class NativeProfileDialog(MessageBoxBase):
             marked = index == selected
             if marked != step.login_entry:
                 self.steps[index] = replace(step, login_entry=marked)
-                self.step_list.item(index).setText(self._step_text(index + 1, self.steps[index]))
         self._sync_buttons()
 
     def _undo(self) -> None:
         self._set_message("")
         self.steps.pop()
         self.step_list.takeItem(self.step_list.count() - 1)
+        self._sync_buttons()
+
+    def _toggle_direct_after(self) -> None:
+        row = self.step_list.currentRow()
+        if not self.direct_button.isEnabled() or row < 0:
+            return
+        selected = -1 if self.steps[row].direct_after else row
+        self.steps = [replace(step, direct_after=(index == selected)) for index, step in enumerate(self.steps)]
         self._sync_buttons()
 
     def _clear(self) -> None:
@@ -303,7 +400,10 @@ class NativeProfileDialog(MessageBoxBase):
         if self.record_button.isChecked():
             return
         try:
-            save_native_profile(self.slot, self.uid.text().strip(), self.launcher_path.text().strip(), self.steps)
+            direct = self.wegame_direct.isChecked()
+            steps = self.steps if direct else [replace(step, direct_after=False) for step in self.steps]
+            save_native_profile(self.slot, self.uid.text().strip(), self.launcher_path.text().strip(),
+                                steps, wegame_direct=direct)
         except (ValueError, OSError) as exc:
             self._set_message(f"无法保存配置。{exc}")
             return

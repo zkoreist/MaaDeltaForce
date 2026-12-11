@@ -16,9 +16,15 @@ import win32gui
 import win32process
 import win32ts
 from maa.toolkit import Toolkit
+from agent.native_background import physical_pixels
+from agent.native_focus import LaunchFocus
 
 
 _GAME_EXES = {"deltaforceclient-win64-shipping.exe", "deltaforceclient.exe"}
+
+
+def fits_720p_canvas(width: int, height: int) -> bool:
+    return height > 0 and round(width * 720 / height) == 1280
 
 
 def game_process_running() -> bool:
@@ -67,6 +73,9 @@ class NativeClient:
         self.pid = win32process.GetWindowThreadProcessId(hwnd)[1]
         self._foreground_lost = False
         self.background_error = ""
+        self._launch_focus: LaunchFocus | None = None
+        self._resize_requested = False
+        self._managed_client_size: tuple[int, int] | None = None
         self.process = win32api.OpenProcess(win32con.SYNCHRONIZE | 0x1000, False, self.pid)
         try:
             name = ctypes.create_unicode_buffer(32768)
@@ -134,31 +143,98 @@ class NativeClient:
             return "无法核对绑定的游戏窗口"
         return ""
 
-    def wait_for_background(self) -> None:
-        """Allow a newly launched game to yield focus naturally. No inputs during this wait."""
+    def wait_for_background(self, focus: LaunchFocus | None = None) -> None:
+        """Wait out the transient gap while Windows assigns the new foreground."""
+        self._launch_focus = focus
         deadline = time.monotonic() + 12
-        while self._foreground_pid() in (None, self.pid) and time.monotonic() < deadline:
+        waiting_pids = (None,) if focus is not None else (None, self.pid)
+        while self._foreground_pid() in waiting_pids and time.monotonic() < deadline:
             error = self._background_window_error()
             if error:
                 self.background_error = error
                 break
             time.sleep(0.2)
         self.require_background()
+        if focus:
+            focus.finish_startup()
 
     def require_background(self, *, allow_hidden: bool = False) -> None:
         """Require an unlocked desktop and another foreground process for the whole visit."""
         if not self.background_error:
             error = self._background_window_error(allow_hidden=allow_hidden)
-            if not error:
+            if not error and self._launch_focus is not None:
+                try:
+                    self._launch_focus.check_target(self.hwnd)
+                except (RuntimeError, pywintypes.error) as exc:
+                    error = str(exc)
+            elif not error:
                 foreground_pid = self._foreground_pid()
                 if foreground_pid is None:
                     error = "无法确认当前前台应用"
                 elif foreground_pid == self.pid:
                     error = "游戏已转到前台，请切回其他应用并保持游戏窗口已还原"
+            if not error and self._managed_client_size and not allow_hidden:
+                try:
+                    with physical_pixels():
+                        if not fits_720p_canvas(*win32gui.GetClientRect(self.hwnd)[2:]):
+                            error = "游戏客户区尺寸已改变，请检查游戏显示模式后重试"
+                except (OSError, pywintypes.error):
+                    error = "无法核对游戏客户区尺寸"
             if error:
                 self.background_error = error
         if self.background_error:
             raise RuntimeError(f"本轮后台输入已停止：{self.background_error}。请检查游戏后重试")
+
+    def fit_background_window(self) -> None:
+        """Fit only this visit's launched client, without moving/resuming/activating it."""
+        from agent.native_launcher import _ensure_input_allowed
+
+        if self._launch_focus is None:
+            raise RuntimeError("只有本轮启动的后台游戏窗口可以调整尺寸")
+        self.check_window()
+        self.require_background()
+        _ensure_input_allowed(self.hwnd)
+        with physical_pixels():
+            width, height = win32gui.GetClientRect(self.hwnd)[2:]
+            if fits_720p_canvas(width, height):
+                self._managed_client_size = (width, height)
+                return
+            scale = min(width // 16, height // 9)
+            if scale < 1 or self._resize_requested:
+                raise RuntimeError("无法将本轮游戏客户区调整到 16:9，请检查游戏显示模式")
+            target = (16 * scale, 9 * scale)
+            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+            outer_w = right - left - width + target[0]
+            outer_h = bottom - top - height + target[1]
+            if outer_w < target[0] or outer_h < target[1]:
+                raise RuntimeError("无法确认游戏窗口边框尺寸，已停止调整")
+            flags = (win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
+                     | win32con.SWP_NOOWNERZORDER | win32con.SWP_ASYNCWINDOWPOS)
+            self.require_background()
+            self._resize_requested = True
+            try:
+                # The game has its own input queue. Queue the resize on its
+                # thread so a hung or busy client cannot block this runner.
+                win32gui.SetWindowPos(self.hwnd, 0, 0, 0, outer_w, outer_h, flags)
+            except pywintypes.error as exc:
+                raise RuntimeError("Windows 未能调整游戏窗口，请检查启动权限和游戏显示模式") from exc
+            deadline = time.monotonic() + 4
+            stable_since = None
+            while time.monotonic() < deadline:
+                self.require_background()
+                if (win32gui.GetClientRect(self.hwnd)[2:] == target
+                        and win32gui.GetWindowRect(self.hwnd)[:2] == (left, top)):
+                    if stable_since is None:
+                        stable_since = time.monotonic()
+                    elif time.monotonic() - stable_since >= 0.6:
+                        self._managed_client_size = target
+                        print(f"[Runner] 本轮游戏客户区已调整为 {target[0]}×{target[1]}", flush=True)
+                        return
+                else:
+                    stable_since = None
+                time.sleep(0.1)
+        self.background_error = f"游戏未在原位保持 {target[0]}×{target[1]} 客户区，请使用可调整尺寸的窗口模式"
+        raise RuntimeError(self.background_error)
 
     def _wait_background_exit(self, timeout_ms: int) -> bool:
         from agent.native_power import desktop_ready
@@ -167,6 +243,8 @@ class NativeClient:
         while time.monotonic() < deadline:
             if self.exited(100):
                 return True
+            if self._launch_focus:
+                self._launch_focus.observe_previous_window()
             # A closing client can hide or destroy its window before its process
             # exits. Wait without sending input while the window is gone.
             if win32gui.IsWindow(self.hwnd):
@@ -186,6 +264,8 @@ class NativeClient:
             self.check_window()
             if guard:
                 guard()
+            if background and self._launch_focus:
+                self._launch_focus.before_transition(self.hwnd)
             win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
             if (not wait_for_exit(3500) and game_window() == self.hwnd
                     and (not background or win32gui.IsWindowVisible(self.hwnd))):
@@ -209,3 +289,5 @@ class NativeClient:
                     tasker.post_task("NativeConfirmClientExit").wait()
         if not wait_for_exit(30000) or game_window() is not None:
             raise RuntimeError("未确认本地游戏进程已退出，已暂停换号；请检查游戏退出提示")
+        if background and self._launch_focus:
+            self._launch_focus.after_exit()

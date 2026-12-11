@@ -10,7 +10,7 @@ import win32gui
 from maa.controller import CustomController
 
 from agent.native_background import capture_background_client, physical_pixels
-from agent.native_client import NativeClient
+from agent.native_client import NativeClient, fits_720p_canvas
 
 _WM_MOUSEHWHEEL = 0x020e  # Not exported by pywin32.
 
@@ -56,7 +56,7 @@ class NativeBackgroundController(CustomController):
                 self.client.require_background()
                 image = capture_background_client(self.client.hwnd)
                 self.client.require_background()
-                if round(image.width * 720 / image.height) != 1280:
+                if not fits_720p_canvas(image.width, image.height):
                     raise RuntimeError("后台收菜需要 16:9 的游戏客户区")
                 if image.getbbox() is not None:
                     self._frame_size = image.size
