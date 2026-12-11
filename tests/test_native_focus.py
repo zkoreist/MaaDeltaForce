@@ -36,6 +36,20 @@ class LaunchFocusTests(unittest.TestCase):
         self.assertEqual(self.current, 10)
         self.assertEqual([c.args for c in self.restore.call_args_list], [(10,), (10,)])
 
+    def test_verified_menu_click_tick_carries_into_quick_login_and_rejects_later_input(self):
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        focus.check_target(10, launcher=True)
+        focus.before_transition(10)
+        self.input_tick.return_value = 105
+        self.current = 20  # The previously idle library's verified QQ dialog took focus.
+        focus.after_menu_switch(105)
+        focus.check_target(20, launcher=True)
+        self.restore.assert_not_called()
+        focus.before_transition(20)
+        self.input_tick.return_value = 106
+        with self.assertRaisesRegex(RuntimeError, "新的输入"):
+            focus.after_menu_switch(105)
+
     def test_refused_restore_allows_only_idle_owned_window_and_stops_on_input(self):
         self.restore.side_effect = pywintypes.error(5, "SetForegroundWindow", "denied")
         self.focus.before_transition()

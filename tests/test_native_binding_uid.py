@@ -17,6 +17,65 @@ from tests.test_native_maa import _make_synthetic_frame
 
 
 class BindingWatermarkTests(unittest.TestCase):
+    def test_startup_in_original_aspect_waits_past_renderer_reset_before_fitting(self):
+        now = 0.
+        game = Mock(hwnd=17)
+        game.process_age.return_value = 0.
+        frame = np.ones((720, 960, 3), dtype="uint8")
+        old_shape = frame.shape
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+        with (patch.object(binding.time, "monotonic", side_effect=lambda: now),
+              patch.object(binding.time, "sleep", side_effect=advance),
+              patch.object(binding.win32gui, "GetClientRect", return_value=(0, 0, 1280, 960)),
+              patch.object(binding, "Win32Controller") as create,
+              patch.object(binding, "Tasker"),
+              patch.object(binding, "_render_marker", side_effect=lambda *args: binding._MODE if now >= 34 else None)):
+            ctrl = create.return_value
+            ctrl.post_screencap.return_value.wait.return_value.get.return_value = frame
+            self.assertIsNone(binding.wait_for_native_render(game, Mock(), Mock()))
+            self.assertGreaterEqual(now, 45.)
+            create.assert_called_once_with(17, binding.MaaWin32ScreencapMethodEnum.PrintWindow, 0, 0)
+            ctrl.post_click.assert_not_called()
+            self.assertEqual(frame.shape, old_shape)
+            game.fit_visit_window.assert_not_called()
+
+    def test_startup_probe_does_not_resize_when_game_never_shows_a_marker(self):
+        game = Mock(hwnd=17)
+        game.process_age.return_value = 75.
+        with (patch.object(binding.time, "monotonic", side_effect=[0, 0, 1, 151]),
+              patch.object(binding.time, "sleep"),
+              patch.object(binding.win32gui, "GetClientRect", return_value=(0, 0, 1280, 960)),
+              patch.object(binding, "Win32Controller") as create, patch.object(binding, "Tasker")):
+            create.return_value.post_screencap.return_value.wait.return_value.get.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "入口超时"):
+                binding.wait_for_native_render(game, Mock(), Mock())
+            game.fit_visit_window.assert_not_called()
+
+    def test_real_ocr_readiness_finds_letterboxed_watermark_without_exposing_role(self):
+        folder = Path(self.enterContext(TemporaryDirectory(ignore_cleanup_errors=True)))
+        Toolkit.init_option(str(folder), {"logging": False})
+        Tasker.set_stdout_level(LoggingLevelEnum.Off)
+        Tasker.set_save_draw(False)
+        Tasker.set_save_on_error(False)
+        good = _make_synthetic_frame(folder / "role.png", [(13, 3, "CN-UID: 765432109", 23)])
+        ctrl = StaticImageController(good)
+        self.assertTrue(ctrl.post_connection().wait().succeeded)
+        resource = Resource()
+        self.assertTrue(resource.post_bundle(RESOURCE_DIR).wait().succeeded)
+        tasker = Tasker()
+        self.assertTrue(tasker.bind(resource, ctrl))
+        frame = ctrl.screencap()
+        original = np.pad(frame, ((120, 120), (0, 0), (0, 0)))
+        self.assertEqual(binding._render_marker(tasker, resource, original, []), "watermark")
+        self.assertIsNone(binding._render_marker(tasker, resource, np.full_like(original, 25), []))
+        start_text = (610, 641, "开始游戏", 21)
+        for lines, expected in [([start_text], None), ([start_text, (1221, 635, "表情", 19)], "ready_room")]:
+            ready = _make_synthetic_frame(folder / "ready.png", lines)
+            self.assertEqual(binding._render_marker(tasker, resource, StaticImageController(ready).screencap(), []),
+                             expected)
+
     def test_real_resource_rejects_displaced_and_security_even_with_valid_uid(self):
         folder = Path(self.enterContext(TemporaryDirectory(ignore_cleanup_errors=True)))
         Toolkit.init_option(str(folder), {"logging": False})
@@ -62,6 +121,8 @@ class BindingVisitTests(unittest.TestCase):
     def setUp(self):
         self.game = self.enterContext(patch.object(binding, "NativeClient")).return_value
         self.game.hwnd = 17
+        self.game.fit_visit_window.return_value = (1280, 720)
+        self.render_wait = self.enterContext(patch.object(binding, "wait_for_native_render"))
         self.enterContext(patch.object(binding, "physical_pixels", nullcontext))
         self.enterContext(patch.object(binding, "desktop_ready", return_value=True))
         gui = self.gui = self.enterContext(patch.object(binding, "win32gui"))
@@ -88,6 +149,43 @@ class BindingVisitTests(unittest.TestCase):
         self.game.check_session_before_exit.assert_called_once_with(self.tk)
         self.game.finish.assert_called_once_with(self.tk, shared_desktop=False, background=True, cancelled=ANY)
         self.game.release.assert_called_once()
+
+    def test_late_renderer_resize_discards_old_mode_and_observes_fresh_uid(self):
+        def refit(guard, *, startup_retry=False):
+            if startup_retry:
+                self.gui.GetClientRect.return_value = (0, 0, 1280, 720)
+            return (1280, 720)
+        self.game.fit_visit_window.side_effect = refit
+        def recognize(*_):
+            if self.observe.call_count == 1:
+                self.gui.GetClientRect.return_value = (0, 0, 1280, 960)
+                return self.mode
+            return self.watermark
+        self.observe.side_effect = recognize
+        self.assertEqual(binding.discover_and_close(17, Mock()), self.watermark[0])
+        self.assertEqual(self.game.fit_visit_window.call_args_list[-1].kwargs, {"startup_retry": True})
+        self.ctrl.post_click.assert_not_called()
+
+    def test_renderer_resize_after_first_click_preserves_client(self):
+        self.observe.return_value = self.mode
+        def click(*_):
+            self.gui.GetClientRect.return_value = (0, 0, 1280, 960)
+            return Mock()
+        self.ctrl.post_click.side_effect = click
+        with self.assertRaisesRegex(RuntimeError, "尺寸发生变化"):
+            binding.discover_and_close(17, Mock())
+        self.ctrl.post_click.assert_called_once()
+        self.game.fit_visit_window.assert_called_once()
+        self.game.finish.assert_not_called()
+
+    def test_stale_screencap_from_old_aspect_is_discarded_before_ocr(self):
+        full = np.ones((720, 1280), dtype="uint8")
+        old = np.ones((720, 960), dtype="uint8")
+        self.ctrl.post_screencap.return_value.wait.return_value.get.side_effect = [old, full, full, full]
+        self.observe.return_value = self.watermark
+        self.assertEqual(binding.discover_and_close(17, Mock()), self.watermark[0])
+        self.assertEqual(self.observe.call_count, 3)
+        self.ctrl.post_click.assert_not_called()
 
     def test_unresponsive_background_mode_borrows_once_and_returns_focus_before_uid(self):
         now = 0.0

@@ -5,7 +5,7 @@ import unittest
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 import pywintypes
@@ -72,6 +72,30 @@ class BackgroundLauncherTests(unittest.TestCase):
         self.assertFalse(self.replay.click(self.step, None, lambda: None))
         self.post.assert_not_called()
 
+    def test_only_an_explicit_loan_can_complete_the_recorded_avatar_switch(self):
+        avatar = replace(self.step, wegame_avatar=True)
+        switch = replace(self.step, point=(120, 150))
+        next_step = replace(self.step, login_entry=True)
+        self.enterContext(patch.object(launcher, "_replay_avatar", return_value=self.point))
+        self.enterContext(patch.object(launcher, "_library_ready", return_value=True))
+        clock = self.enterContext(patch.object(background.time, "monotonic", return_value=100.0))
+        fallback = Mock(return_value=123)
+        focus = Mock()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                clock.return_value = 100
+                replay = background.BackgroundLauncherReplay(focus, menu_fallback=fallback if enabled else None)
+                self.assertTrue(replay.click(avatar, switch, lambda: None))
+                self.assertFalse(replay.click(switch, next_step, lambda: None))
+                self.assertFalse(replay.try_avatar_switch(switch, next_step, lambda: None))
+                clock.return_value += 9
+                self.assertFalse(replay.try_avatar_switch(replace(switch), next_step, lambda: None))
+                self.assertEqual(replay.try_avatar_switch(switch, next_step, lambda: None), enabled)
+                self.assertFalse(replay.account_selected)
+                self.assertFalse(replay.try_avatar_switch(switch, next_step, lambda: None))
+        fallback.assert_called_once_with(avatar, switch, 11)
+        focus.after_menu_switch.assert_called_once_with(123)
+
     def replay_wegame_login(self, *, select_account=True):
         exe = Path("wegame.exe").resolve()
         account = replace(self.step, exe=exe, window_class="AccountPicker", account_row=True,
@@ -118,7 +142,7 @@ class BackgroundLauncherTests(unittest.TestCase):
                 visible = True
                 self.windows.side_effect = lambda step: ([10] if visible else []) if step is account else [11]
                 box = 15, 10, 33, 30
-                proof = box, hashlib.sha256(self.frame.crop(box).tobytes()).hexdigest()
+                proof = [(box, hashlib.sha256(self.frame.crop(box).tobytes()).hexdigest())]
                 def confirm(*args):
                     nonlocal visible
                     self.assertEqual(args[0:2], (exe, 11))
@@ -160,7 +184,7 @@ class BackgroundLauncherTests(unittest.TestCase):
         self.draw_button((245, 185), "Start game")
         self.draw_button((190, 90), "Delta Force")
         self.heading = (150, 75, 237, 106)
-        self.proof = self.heading, hashlib.sha256(self.frame.crop(self.heading).tobytes()).hexdigest()
+        self.proof = [(self.heading, hashlib.sha256(self.frame.crop(self.heading).tobytes()).hexdigest())]
         tile = replace(library, point=(60, 165), image=self.crop((60, 165), launcher.PATCH_SIZE))
         start = replace(library, point=(245, 185), image=self.crop((245, 185), launcher.PATCH_SIZE))
         self.assertTrue(self.replay.click(tile, start, lambda: None))

@@ -54,6 +54,69 @@ class NativeLauncherTests(unittest.TestCase):
             self.save(1, "987654321", featureless)
         self.assertEqual(native.load_native_profile(1, self.root).uid, self.profile.uid)
 
+    def test_only_marked_library_avatar_relocates_before_the_recorded_switch_button(self):
+        avatar = replace(self.step, wegame_avatar=True, exe=self.root / "qbblinktrial" / "browser.exe")
+        switch = replace(avatar, wegame_avatar=False)
+        picker = replace(self.step, login_entry=True)
+        row = replace(self.step, account_row=True, image=self.step.image.resize(native.ACCOUNT_ROW_SIZE))
+        steps = [avatar, switch, picker, row]
+        native.save_native_profile(1, self.profile.uid, self.exe, steps, root=self.root)
+        loaded = native.load_native_profile(1, self.root)
+        self.assertEqual([step.wegame_avatar for step in loaded.steps], [True, False, False, False])
+        for invalid in ([avatar, picker, row], [avatar, avatar, picker, row], [replace(avatar, exe=self.exe), *steps[1:]]):
+            with self.assertRaisesRegex(ValueError, "头像"):
+                native.save_native_profile(1, self.profile.uid, self.exe, invalid, root=self.root)
+
+    def test_foreground_and_background_relocate_the_same_avatar_then_require_switch_template(self):
+        from agent import native_launcher_replay as replay
+        import win32con
+
+        def library(color, shift=0):
+            image = Image.new("RGB", (500, 300), "#1f2327")
+            draw = ImageDraw.Draw(image)
+            for y, width in ((21, 14), (26, 10), (31, 13)):
+                draw.rectangle((365+shift, y, 365+shift+width-1, y+1), fill="#ddddee")
+            draw.line((340+shift, 17, 340+shift, 36), fill="#55585a")
+            draw.ellipse((294+shift, 15, 317+shift, 38), fill=color, outline="#dddddd")
+            return image
+
+        old, actual = library("#111111"), library("#f0a035", 12)
+        avatar = replace(self.step, exe=self.root / "qbblink" / "browser.exe", client_size=old.size,
+                         point=(306, 27), image=old.crop((258, 7, 354, 47)), wegame_avatar=True)
+        switch = replace(avatar, point=(300, 120), image=button("Switch user"), wegame_avatar=False)
+        self.enterContext(patch.object(native, "_matching_windows", return_value=[2]))
+        self.enterContext(patch.object(native, "_library_ready", return_value=True))
+        self.enterContext(patch.object(native, "_ensure_input_allowed"))
+        self.enterContext(patch.object(native, "_active_window", return_value=True))
+        self.enterContext(patch.object(native, "_uncovered", return_value=True))
+        self.enterContext(patch.object(native, "_root_at", return_value=2))
+        self.enterContext(patch("win32gui.GetWindowText", return_value="WeGame"))
+        self.enterContext(patch("win32gui.GetClientRect", return_value=(0, 0, *actual.size)))
+        self.enterContext(patch("win32gui.ClientToScreen", side_effect=lambda _, p: p))
+        self.enterContext(patch("win32gui.GetCursorPos", return_value=(318, 27)))
+        self.enterContext(patch("win32api.SetCursorPos"))
+        self.enterContext(patch.object(native.time, "sleep"))
+        self.enterContext(patch.object(native, "capture_background_client", return_value=actual))
+        self.enterContext(patch.object(native, "_grab_rect", side_effect=lambda x,y,w,h: actual.crop((x,y,x+w,y+h))))
+        mouse = self.enterContext(patch("win32api.mouse_event"))
+        self.assertTrue(native._click_if_matches(avatar, lambda: None))
+        mouse.assert_any_call(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+        mouse.reset_mock()
+        self.assertFalse(native._click_if_matches(switch, lambda: None))
+        mouse.assert_not_called()
+
+        self.enterContext(patch.object(replay, "_guard"))
+        hit = self.enterContext(patch.object(replay, "_target_at", return_value=(2, 99)))
+        self.enterContext(patch.object(replay, "capture_background_client", return_value=actual))
+        post = self.enterContext(patch("win32gui.PostMessage"))
+        playback = replay.BackgroundLauncherReplay()
+        self.assertTrue(playback.click(avatar, switch, lambda: None))
+        self.assertTrue(all(c.args == (2, (318, 27)) for c in hit.call_args_list))
+        post.assert_any_call(2, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, 99)
+        post.reset_mock()
+        self.assertFalse(playback.click(switch, None, lambda: None))
+        post.assert_not_called()
+
     def test_wegame_library_webhelper_must_belong_to_selected_install(self) -> None:
         helper = self.root / "qbblinktrial" / "browser.exe"
         self.assertTrue(native._launcher_window(helper, self.exe))
@@ -269,6 +332,55 @@ class NativeLauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "1 或 3 步未匹配"):
             native.launch_native_profile(profile, lambda: None)
         self.assertEqual([c.args[0] for c in click.call_args_list], [first, row])
+
+    def test_menu_fallback_consumes_only_switch_and_still_replays_account_row(self):
+        library = self.exe.parent / "qbblinktrial" / "browser.exe"
+        avatar = replace(self.step, exe=library, window_class="CefTopWindow", wegame_avatar=True)
+        switch = replace(avatar, wegame_avatar=False)
+        picker = replace(self.step, window_class="TWINCONTROL", login_entry=True)
+        row = replace(picker, login_entry=False, account_row=True, image=button("saved QQ").resize(native.ACCOUNT_ROW_SIZE))
+        login = replace(picker, login_entry=False)
+        start = replace(switch, image=button("Start game"))
+        steps = (avatar, switch, picker, row, login, start)
+        profile = replace(self.profile, steps=steps)
+        seen = []
+        dialog = False
+
+        def click(step, next_step, check):
+            nonlocal dialog
+            if step is switch:
+                return False
+            if step is login:
+                self.assertIs(seen[-1], row)
+                dialog = False
+            seen.append(step)
+            return True
+
+        def fallback(step, next_step, check):
+            nonlocal dialog
+            self.assertEqual((step, next_step), (switch, picker))
+            seen.append(step)
+            dialog = True
+            return True
+
+        def windows(step):
+            return ([22] if dialog else []) if step.exe == self.exe else [11]
+
+        self.enterContext(patch("win32gui.IsIconic", return_value=False))
+        self.enterContext(patch("win32gui.GetWindowText", return_value="WeGame"))
+        self.enterContext(patch("agent.native_power.desktop_ready", return_value=True))
+        self.enterContext(patch.object(native, "_library_ready", return_value=True))
+        self.enterContext(patch.object(native, "_matching_windows", side_effect=windows))
+        self.enterContext(patch.object(native, "_physical_pixels", nullcontext))
+        self.enterContext(patch.object(native.time, "sleep"))
+        replay = self.enterContext(patch("agent.native_launcher_replay.BackgroundLauncherReplay")).return_value
+        replay.click.side_effect = click
+        replay.try_avatar_switch.side_effect = fallback
+        hwnd = native.launch_native_profile(profile, lambda: 99 if seen and seen[-1] is start else None,
+                                            background=True, focus=Mock(), menu_fallback=Mock())
+        self.assertEqual(hwnd, 99)
+        self.assertEqual(seen, list(steps))
+        self.assertEqual(replay.try_avatar_switch.call_count, 1)
 
 
 if __name__ == "__main__":

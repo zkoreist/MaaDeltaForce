@@ -12,7 +12,7 @@ class NativeWindowFitTests(unittest.TestCase):
         self.game = object.__new__(native_client.NativeClient)
         self.game.hwnd = 47
         self.game._launch_focus = Mock()
-        self.game._resize_requested = False
+        self.game._resize_requests = 0
         self.game._managed_client_size = None
         self.game.background_error = ""
         self.game.check_window = Mock()
@@ -52,6 +52,30 @@ class NativeWindowFitTests(unittest.TestCase):
         self.assertEqual(self.game._managed_client_size, self.size)
         self.resize.assert_not_called()
 
+    def test_renderer_restores_saved_aspect_then_settles_after_second_request(self):
+        def resize(*_):
+            self.size = (1280, 720)
+        def startup_tick(seconds):
+            self.advance(seconds)
+            if self.clock >= 101 and self.resize.call_count == 1:
+                self.size = (1280, 960)
+        self.resize.side_effect = resize
+        self.sleep.side_effect = startup_tick
+        self.game.fit_background_window()
+        self.assertEqual(self.resize.call_count, 2)
+        self.assertEqual(self.game._managed_client_size, (1280, 720))
+        self.assertGreaterEqual(self.clock, 104)
+
+    def test_replaced_hwnd_while_settling_is_never_resized_again(self):
+        def check():
+            if self.resize.called:
+                raise RuntimeError("窗口已更换")
+        self.game.check_window.side_effect = check
+        with self.assertRaisesRegex(RuntimeError, "窗口已更换"):
+            self.game.fit_background_window()
+        self.resize.assert_called_once()
+        self.assertIsNone(self.game._managed_client_size)
+
     def test_attached_game_or_lost_desktop_or_permission_cannot_be_resized(self):
         self.game._launch_focus = None
         with self.assertRaisesRegex(RuntimeError, "本轮启动"):
@@ -77,4 +101,4 @@ class NativeWindowFitTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "未在原位保持"):
             self.game.fit_background_window()
         self.assertIsNone(self.game._managed_client_size)
-        self.resize.assert_called_once()
+        self.assertEqual(self.resize.call_count, 2)

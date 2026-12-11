@@ -35,6 +35,14 @@ class _PopupSelection(NamedTuple):
     point: tuple[int, int]
 
 
+class _AvatarMenu(NamedTuple):
+    avatar: launcher.LauncherStep
+    switch: launcher.LauncherStep
+    hwnd: int
+    owner: tuple[int, int]
+    sent_at: float
+
+
 def _target_at(hwnd: int, point: tuple[int, int]) -> tuple[int, int]:
     """Hit-test the calibrated window's own children, even when another app covers it."""
     target = hwnd
@@ -81,8 +89,9 @@ def _changed(old: Image.Image, new: Image.Image, box: tuple[int, int, int, int])
 
 
 class BackgroundLauncherReplay:
-    def __init__(self, focus: LaunchFocus | None = None):
+    def __init__(self, focus: LaunchFocus | None = None, *, menu_fallback=None):
         self.focus = focus
+        self.menu_fallback = menu_fallback
         self.before: dict[int, Image.Image] | None = None
         self.last_hwnd = 0
         self.last_box = (0, 0, 0, 0)
@@ -92,6 +101,36 @@ class BackgroundLauncherReplay:
         self.library_launch: _LibraryLaunch | None = None
         self.sent_library_start = False
         self.popup_selection: _PopupSelection | None = None
+        self.avatar_menu: _AvatarMenu | None = None
+
+    def try_avatar_switch(self, step, next_step, check_input) -> bool:
+        menu = self.avatar_menu
+        if (menu is None or menu.switch is not step or next_step is None or self.account_selected
+                or time.monotonic() - menu.sent_at < 8):
+            return False
+        hwnd = menu.hwnd
+        _guard(hwnd, menu.avatar, self.focus)
+        if (win32process.GetWindowThreadProcessId(hwnd) != menu.owner
+                or launcher._matching_windows(step) != [hwnd] or not launcher._library_ready(hwnd)):
+            raise RuntimeError("WeGame 头像菜单的窗口已变化，已暂停轮换")
+        # Preserve the existing visual-transition requirement for any remaining
+        # confirmation step. A new QQ login HWND can proceed normally.
+        others = launcher._matching_windows(next_step)
+        if len(others) > 1:
+            raise RuntimeError("切号后存在多个匹配窗口，已暂停轮换")
+        before = {h: capture_background_client(h) for h in {hwnd, *others}}
+        check_input()
+        if self.focus:
+            self.focus.before_transition(hwnd)
+        self.avatar_menu = None
+        tick = self.menu_fallback(menu.avatar, step, hwnd)
+        if type(tick) is not int:
+            raise RuntimeError("未确认 WeGame 切号菜单已归还前台，已暂停轮换")
+        if self.focus:
+            self.focus.after_menu_switch(tick)
+        self.before = before
+        self.last_hwnd = 0  # Only changes at the next recorded control can advance.
+        return True
 
     def _advanced(self, hwnd: int, frame: Image.Image, box: tuple[int, int, int, int]) -> bool:
         if self.before is None or hwnd not in self.before:
@@ -144,6 +183,12 @@ class BackgroundLauncherReplay:
             return False
         x = min(w - 1, round(step.point[0] * sx))
         ys = [min(h - 1, round(step.point[1] * sy))]
+        if step.wegame_avatar:
+            avatar = launcher._replay_avatar(hwnd, step, frame)
+            if avatar is None:
+                return False
+            x, y = avatar
+            ys = [y]
         size = round(step.image.width * sx), round(step.image.height * sy)
         left, _ = launcher._patch_origin((x, 0), frame.size, size)
         if step.account_row:
@@ -162,7 +207,7 @@ class BackgroundLauncherReplay:
             _, top = launcher._patch_origin((x, y), frame.size, size)
             box = left, top, left + size[0], top + size[1]
             patch = frame.crop(box).resize(step.image.size, Image.Resampling.BILINEAR)
-            if launcher._step_matches(step, patch) or launcher._row_offsets(step.image, patch):
+            if step.wegame_avatar or launcher._step_matches(step, patch) or launcher._row_offsets(step.image, patch):
                 candidates.append((y, box))
         if not candidates:
             return False
@@ -172,6 +217,13 @@ class BackgroundLauncherReplay:
         needs_proof = not any(advanced(frame, box) for _, box in candidates)
         if needs_proof and not (same_library() or popup_closed()):
             return False
+        def matches_control(current, point, box):
+            if current.size != (w, h):
+                return False
+            if step.wegame_avatar:
+                return launcher._replay_avatar(hwnd, step, current) == point
+            return launcher._step_matches(step, current.crop(box))
+
         matches = []
         for y, box in candidates:
             # Calibration can include a hover highlight. Ask only the matched
@@ -180,7 +232,7 @@ class BackgroundLauncherReplay:
             target, pos = _target_at(hwnd, (x, y))
             win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, pos)
             time.sleep(0.15)
-            if launcher._step_matches(step, capture_background_client(hwnd).crop(box)):
+            if matches_control(capture_background_client(hwnd), (x, y), box):
                 matches.append(((x, y), box))
             if len(matches) > 1:
                 raise RuntimeError("后台启动器中有多个匹配的账号行")
@@ -200,7 +252,7 @@ class BackgroundLauncherReplay:
             else:
                 return False
         frame = capture_background_client(hwnd)
-        if frame.size != (w, h) or not launcher._step_matches(step, frame.crop(box)):
+        if not matches_control(frame, point, box):
             return False
         confirmed = heading_matches(frame, proof) if needs_proof else advanced(frame, box)
         if not confirmed:
@@ -236,6 +288,12 @@ class BackgroundLauncherReplay:
         win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
         win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, pos)
         self.before, self.last_hwnd, self.last_box = before, hwnd, box
+        self.avatar_menu = None
+        if (self.menu_fallback is not None and step.wegame_avatar and next_step is not None and not next_step.login_entry
+                and not next_step.account_row and not next_step.direct_after and not next_step.wegame_avatar
+                and (next_step.exe, next_step.window_class) == (step.exe, step.window_class)):
+            self.avatar_menu = _AvatarMenu(step, next_step, hwnd, win32process.GetWindowThreadProcessId(hwnd),
+                                          time.monotonic())
         self.popup_selection = popup_selection
         self.account_selected |= step.account_row
         self.library_login = None

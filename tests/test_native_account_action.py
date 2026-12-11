@@ -6,13 +6,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 from maa.custom_action import CustomAction
 from maa.tasker import Tasker
 from maa.toolkit import Toolkit
 
 import test_native_maa as fixtures
 from agent.accounts import AccountRunExit
-from agent.actions import BlackSiteCraftOrchestrator, CycleWait, NATIVE_ENTRY_OVERRIDE, NativeBackgroundResponseError
+from agent.actions import (
+    BlackSiteCraftOrchestrator, CycleWait, NATIVE_ENTRY_OVERRIDE, NativeBackgroundResponseError,
+    read_native_watermark,
+)
 
 
 class NativeAccountActionTests(unittest.TestCase):
@@ -28,6 +32,30 @@ class NativeAccountActionTests(unittest.TestCase):
 
     def step(self):
         return self.action._run_rotation_step(self.ctx, {"native_rotation": True}, 0, close_only=False)
+
+    def test_uid_requires_two_complete_readings_from_different_scales(self):
+        image = np.zeros((720, 1280, 3), dtype=np.uint8)
+        uid, other = "12345678901", "12345678902"
+
+        def result(digits, continuation=None):
+            line = SimpleNamespace(text="CN-UID:" + digits, box=(5, 2, 200, 20))
+            parts = [line]
+            if continuation:
+                parts.append(SimpleNamespace(text=continuation, box=(207, 3, 44, 18)))
+            return SimpleNamespace(hit=True, filtered_results=[line], all_results=parts)
+
+        for readings, expected in (
+            ([result(uid), result(uid)], uid),  # Two enlarged views agree without consulting 1x.
+            ([result(other), result(uid), result(uid)], uid),
+            ([result(uid[:-2], uid[-2:]), result(uid), result(uid)], uid),
+            ([result(uid), result(uid, "_202612111200"), result(other)], None),
+            ([result(uid), result(other), result(uid[:-1])], None),
+        ):
+            with self.subTest(expected=expected):
+                ocr = Mock(side_effect=readings)
+                self.assertEqual(read_native_watermark(image, ocr), expected)
+                widths = [call.args[0].shape[1] for call in ocr.call_args_list]
+                self.assertEqual(widths, [1280, 1920, 640][:len(readings)])
 
     def test_requires_two_matching_frames_before_crafting_and_leaves_closure_to_runner(self):
         self.action._read_native_uid = Mock(side_effect=[None, "1234567890", "1234567890"])

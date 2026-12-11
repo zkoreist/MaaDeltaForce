@@ -60,10 +60,13 @@ _NATIVE_UID_LINE = re.compile(
 
 
 def read_native_watermark(image: np.ndarray, recognize: Callable) -> str | None:
-    # 原始水印大小随游戏设置不同，先在原尺寸识别，再放大后重试。
+    # A small moving watermark can lose a digit in a single OCR pass.
+    # Accept a frame only when two render scales agree on the entire number.
     height, width = image.shape[:2]
     band = Image.fromarray(image[:max(1, height // 16), :max(1, width // 2)])
-    for crop in (band, band.resize((band.width * 2, band.height * 2), Image.Resampling.BICUBIC)):
+    seen = set()
+    for scale in (2, 3, 1):
+        crop = band if scale == 1 else band.resize((band.width * scale, band.height * scale), Image.Resampling.BICUBIC)
         result = recognize(np.asarray(crop))
         if not result or not result.hit:
             continue
@@ -71,18 +74,21 @@ def read_native_watermark(image: np.ndarray, recognize: Callable) -> str | None:
         candidates = [(item, match[1]) for item, match in matches if match]
         if len(candidates) > 1:
             return None
-        if candidates:
-            item, uid = candidates[0]
-            x, y, w, h = item.box
-            # 截断或拆行的数字不能用来核验完整 UID。
-            if x + w >= crop.width - 1:
-                return None
-            for other in result.all_results:
-                ox, oy, _, oh = other.box
-                if x + w - 2 <= ox <= x + w + h and oy < y + h and y < oy + oh:
-                    if re.match(r"\s*[_0-9]", other.text):
-                        return None
-            return uid
+        if not candidates:
+            continue
+        item, uid = candidates[0]
+        x, y, w, h = item.box
+        if x + w >= crop.width - 1 or not 5 <= len(uid) <= 24:
+            continue
+        for other in result.all_results:
+            ox, oy, _, oh = other.box
+            if (x + w - 2 <= ox <= x + w + h and oy < y + h and y < oy + oh
+                    and re.match(r"\s*[_0-9]", other.text)):
+                break  # A split line is not a complete reading at this scale.
+        else:
+            if uid in seen:
+                return uid
+            seen.add(uid)
     return None
 
 

@@ -106,6 +106,47 @@ class BindingControlTests(unittest.TestCase):
         self.assertEqual([s.account_row for s in steps],[False,True,False,False,False])
         self.assertEqual(self.clicked,["library","menu","login","list","login","signed_in","detail"])
 
+    def test_hover_animation_requires_two_new_matching_frames_before_click(self):
+        start = page(2, [word("启动", 510, 260)])
+        moved = page(2, [word("启动", 525, 270)])
+        for transition in (page(2, []), moved):
+            read = Mock(side_effect=[start, transition, moved, moved])
+            locate = lambda p: w.point if (w := p.one({"启动"})) else None
+            with self.subTest(transition=transition.words), patch.object(bind.win32gui, "PostMessage") as post:
+                step = self.controls._click(2, locate, "无法核对启动按钮", read_page=read)
+                self.assertEqual(step.point, moved.words[0].point)
+                self.assertEqual(read.call_count, 4)
+                down = [c for c in post.call_args_list if c.args[1] == bind.win32con.WM_LBUTTONDOWN]
+                self.assertEqual([c.args[-1] for c in down], [step.point])
+
+    def test_still_unstable_foreground_target_or_new_owner_or_qq_never_gets_clicked(self):
+        self.state = "login"
+        start = self.screen(1)
+        self.selected = self.accounts[-1]
+        changed = self.screen(1)
+        moved = replace(start, words=[start.words[0], replace(start.words[1], x=start.words[1].x+8)])
+        locate = lambda p: p.one({"快捷安全登录"}).point
+        for frame, lease, error in ((changed, None, "当前 QQ 已变化"),
+                                    (replace(start, owner=(3, 1)), None, "窗口或尺寸发生变化"),
+                                    (replace(start, image=start.image.resize((640, 480))), None, "窗口或尺寸发生变化"),
+                                    (moved, Mock(), "悬停后未连续两帧")):
+            read = Mock(side_effect=[start, frame])
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, f"核对快捷按钮.*{error}"):
+                self.controls._click(1, locate, "核对快捷按钮", read_page=read, lease=lease)
+            self.assertEqual(read.call_count, 2)
+            self.assertFalse(self.clicked)
+            if lease:
+                lease.click.assert_not_called()
+
+    def test_switch_user_menu_and_confirmation_require_explicit_account_action(self):
+        switch = word("切换用户", 580, 215)
+        ok = word("确定", 445, 250)
+        account_panel = page(2, [word("个人设置", 580, 135), word("我的资产", 580, 175), switch])
+        self.assertEqual(self.controls._library_action(account_panel), ("switch", switch.point))
+        dialog = page(2, [switch, word("是否要切换用户？", 350, 210), ok])
+        self.assertEqual(bind._confirm_switch(dialog), ok.point)
+        self.assertIsNone(bind._confirm_switch(page(2, [word("确定退出游戏？", 350, 210), ok])))
+
     def test_five_complete_binding_visits_follow_accounts_when_wegame_resorts_the_list(self):
         from agent.wegame_auto_bind import _learn_profiles
 
@@ -158,6 +199,50 @@ class BindingControlTests(unittest.TestCase):
         ImageDraw.Draw(p.image).line([(429,212),(435,218),(441,212)],fill="white",width=2)
         self.assertIsNone(bind._dropdown(p))
         self.assertIsNone(self.controls._library_action(page(2,[])))
+
+    def test_toolbar_menu_with_short_middle_stroke_at_different_dpi(self):
+        image = Image.new("RGB", (500, 500), "#252a2d")
+        draw = ImageDraw.Draw(image)
+        # The recent WeGame toolbar uses three left-aligned strokes, 14/10/13
+        # pixels wide. The minimise and maximise controls sit to its right.
+        for y, width in ((21, 14), (26, 10), (31, 13)):
+            draw.rectangle((365, y, 365+width-1, y+1), fill="#dddddd")
+        draw.rectangle((404, 28, 418, 29), fill="#dddddd")
+        draw.rectangle((440, 21, 452, 31), outline="#dddddd", width=2)
+        for scale in (.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3):
+            with self.subTest(scale=scale):
+                scaled = image.resize((round(500*scale), round(500*scale)), Image.Resampling.LANCZOS)
+                kind, (x, y) = self.controls._library_action(bind.Page(2, (), scaled, []))
+                self.assertEqual(kind, "menu")
+                self.assertLessEqual(abs(x-372*scale), 2)
+                self.assertLessEqual(abs(y-27*scale), 2)
+
+        for y, width in ((21, 14), (26, 14), (31, 14)):
+            draw.rectangle((300, y, 300+width-1, y+1), fill="#dddddd")
+        self.assertIsNone(self.controls._library_action(bind.Page(2, (), image, [])))
+
+    def test_avatar_requires_menu_divider_and_round_photo_across_accounts(self):
+        def toolbar(*, divider=True, menu=True, photo="circle", fill="#f2a760"):
+            image = Image.new("RGB", (500, 500), "#1f2327")
+            draw = ImageDraw.Draw(image)
+            if menu:
+                for y, width in ((21, 14), (26, 10), (31, 13)):
+                    draw.rectangle((365, y, 365+width-1, y+1), fill="#dddddd")
+            if divider:
+                draw.line((340, 17, 340, 36), fill="#55585a")
+            if photo:
+                shape = draw.ellipse if photo == "circle" else draw.rectangle
+                shape((294, 15, 317, 38), fill=fill, outline="#c2dae8")
+                draw.rectangle((302, 21, 309, 30), fill="#393c45")
+            # Another circular toolbar icon must not be mistaken for the photo.
+            draw.ellipse((250, 16, 272, 37), outline="#9a9a9a", width=2)
+            return bind.Page(2, (), image, [])
+
+        for fill in ("#f2a760", "#1f2327", "#597dba"):
+            self.assertEqual(bind.avatar_point(toolbar(fill=fill)), (306, 27))
+        for missing in ({"menu":False}, {"divider":False}, {"photo":None}, {"photo":"square"}):
+            with self.subTest(missing=missing):
+                self.assertIsNone(bind.avatar_point(toolbar(**missing)))
 
     def test_scrollable_account_list_stops_before_any_account_is_chosen(self):
         self.state = "login"

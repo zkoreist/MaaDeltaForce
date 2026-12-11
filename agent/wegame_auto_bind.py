@@ -61,7 +61,10 @@ def _assign_slots(learned: list[NativeProfile], existing: dict[int, NativeProfil
 def _learn_profiles(count, controls, launcher, discover, check):
     check()
     _progress("正在 WeGame 快捷登录列表中识别账号。")
-    order, prefix = controls.open_accounts()
+    order, _ = controls.open_accounts()
+    # The initial menu may already be open. Learn the replay path from
+    # the library reached after our own login and game exit instead.
+    prefix = ()
     order = tuple(order)  # The list can reorder after a successful login.
     expected = _account_set(order, count)
     found = []
@@ -95,7 +98,7 @@ def _learn_profiles(count, controls, launcher, discover, check):
     return [_validate_profile(uid, launcher, (*prefix, *steps)) for uid, steps in found]
 
 
-def _verify_cycle(profiles, discover, check, cancelled):
+def _verify_cycle(profiles, discover, check, cancelled, menu_fallback):
     def checked_window():
         if cancelled() or not desktop_ready():
             raise RuntimeError("启动验证已停止或桌面已锁定。")
@@ -109,7 +112,8 @@ def _verify_cycle(profiles, discover, check, cancelled):
         _progress(f"正在按已绑定的步骤验证账号 {slot}。")
         profile = profiles[slot]
         focus = LaunchFocus(allow_idle_launcher=True)
-        hwnd = launch_native_profile(profile, checked_window, background=True, focus=focus)
+        hwnd = launch_native_profile(profile, checked_window, background=True, focus=focus,
+                                     menu_fallback=menu_fallback)
         if discover(hwnd, expected_uid=profile.uid, focus=focus) != profile.uid:
             raise RuntimeError(f"账号 {slot} 的游戏角色与绑定不符。")
     check()
@@ -144,7 +148,7 @@ def bind_accounts(count: int, *, verify_cycle=False, root: Path = PROJECT_ROOT):
             learned = _learn_profiles(count, controls, launcher, discover, check)
             assigned = _assign_slots(learned, existing)
             if verify_cycle:
-                _verify_cycle(assigned, discover, check, cancelled)
+                _verify_cycle(assigned, discover, check, cancelled, controls.replay_avatar_switch)
             check()
             # Re-read after the game visits. Another console may have edited a binding.
             latest = _existing_profiles(root)

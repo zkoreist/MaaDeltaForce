@@ -20,7 +20,7 @@ from PIL import Image
 from PySide6.QtCore import QLockFile
 
 from agent.accounts import AccountPaths, MAX_ACCOUNT_SLOTS, PROJECT_ROOT
-from agent.native_background import bitmap_rgb, physical_pixels as _physical_pixels
+from agent.native_background import bitmap_rgb, capture_background_client, physical_pixels as _physical_pixels
 
 
 PATCH_SIZE = (96, 40)
@@ -43,6 +43,7 @@ class LauncherStep:
     account_row: bool = False
     login_entry: bool = False
     direct_after: bool = False
+    wegame_avatar: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,7 @@ def _validate_profile(uid: str, launcher: str | Path, steps: Sequence[LauncherSt
     elif any(s.direct_after for s in steps):
         raise ValueError("普通启动模式不能设置直启点")
     _entry_points(steps)
-    for step in steps:
+    for index, step in enumerate(steps):
         if not step.exe.is_absolute() or step.exe.suffix.lower() != ".exe" or not step.window_class:
             raise ValueError("启动器步骤缺少窗口所属程序或窗口类名")
         w, h = step.client_size
@@ -102,6 +103,16 @@ def _validate_profile(uid: str, launcher: str | Path, steps: Sequence[LauncherSt
             raise ValueError("启动器步骤指向的坐标超出窗口范围")
         if step.image.size != size or not _distinctive(step.image):
             raise ValueError("按钮截图缺少可辨识的内容，请指向可见文字或图标重新录制")
+        if type(step.wegame_avatar) is not bool:
+            raise ValueError("WeGame 头像标记无效")
+        if step.wegame_avatar and (
+            step.account_row or step.login_entry or step.direct_after
+            or launcher.name.lower() != "wegame.exe" or not _wegame_webhelper(step.exe)
+            or launcher.parent != step.exe.parent.parent
+            or not any(s.login_entry for s in steps[index+2:])
+            or any(s.login_entry or s.wegame_avatar for s in steps[:index])
+        ):
+            raise ValueError("WeGame 头像必须是同一游戏库内打开切换用户菜单的步骤")
     return NativeProfile(uid, launcher, tuple(steps), wegame_direct)
 
 
@@ -174,6 +185,8 @@ def save_native_profile(slot: int, uid: str, launcher: str | Path, steps: Sequen
                          "login_entry": step.login_entry})
             if step.direct_after:
                 rows[-1]["direct_after"] = True
+            if step.wegame_avatar:
+                rows[-1]["wegame_avatar"] = True
         # Older runners interpret the last recorded step as a game launch.
         payload = {"version": 2 if wegame_direct else 1, "uid": profile.uid,
                    "launcher": str(profile.launcher), "steps": rows}
@@ -213,7 +226,8 @@ def load_native_profile(slot: int, root: Path = PROJECT_ROOT) -> NativeProfile:
                 account_row = row.get("account_row", False)
                 login_entry = row.get("login_entry", False)
                 direct_after = row.get("direct_after", False)
-                if any(type(flag) is not bool for flag in (account_row, login_entry, direct_after)):
+                avatar = row.get("wegame_avatar", False)
+                if any(type(flag) is not bool for flag in (account_row, login_entry, direct_after, avatar)):
                     raise ValueError("账号行或登录页起点标记无效")
                 size = ACCOUNT_ROW_SIZE if account_row else PATCH_SIZE
                 if not re.fullmatch(r"[0-9a-f]{64}\.png", name):
@@ -223,7 +237,7 @@ def load_native_profile(slot: int, root: Path = PROJECT_ROOT) -> NativeProfile:
                         raise ValueError("无效的启动器按钮截图")
                     image = source.convert("RGB")
                 steps.append(LauncherStep(Path(row["exe"]), row["window_class"], _pair(row["client_size"]),
-                                          _pair(row["point"]), image, account_row, login_entry, direct_after))
+                                          _pair(row["point"]), image, account_row, login_entry, direct_after, avatar))
             return _validate_profile(data["uid"], data["launcher"], steps, wegame_direct=direct)
         except (AttributeError, KeyError, TypeError, OSError, ValueError) as exc:
             raise ValueError(f"账号 {slot} 的本地启动器配置无法使用：{exc}") from exc
@@ -441,6 +455,16 @@ def _row_offsets(template: Image.Image, column: Image.Image) -> list[int]:
     return [int(group[np.argmax(score[group])]) for group in groups if group.size]
 
 
+def _replay_avatar(hwnd: int, step: LauncherStep, frame: Image.Image) -> tuple[int, int] | None:
+    import win32gui
+    from agent.wegame_binding_controls import Page, avatar_point
+
+    if (not step.wegame_avatar or not _wegame_webhelper(step.exe) or _matching_windows(step) != [hwnd]
+            or win32gui.GetWindowText(hwnd) != "WeGame" or not _library_ready(hwnd)):
+        return None
+    return avatar_point(Page(hwnd, (), frame, []))
+
+
 def _hover_matches(hwnd: int, point: tuple[int, int], size: tuple[int, int], step: LauncherStep) -> bool:
     import win32api
     import win32gui
@@ -455,6 +479,8 @@ def _hover_matches(hwnd: int, point: tuple[int, int], size: tuple[int, int], ste
     if win32gui.GetCursorPos() != target:
         win32api.SetCursorPos(target)
         time.sleep(0.15)
+    if step.wegame_avatar:
+        return _replay_avatar(hwnd, step, capture_background_client(hwnd)) == point
     return _step_matches(step, _grab_rect(x, y, *size))
 
 
@@ -494,6 +520,10 @@ def _click_if_matches(step: LauncherStep, game_window: Callable[[], int | None],
     if not (0.5 <= sx <= 2.5 and 0.5 <= sy <= 2.5):
         return False
     point = (min(w - 1, round(step.point[0] * sx)), min(h - 1, round(step.point[1] * sy)))
+    if step.wegame_avatar:
+        point = _replay_avatar(hwnd, step, capture_background_client(hwnd))
+        if point is None:
+            return False
     size = (round(step.image.width * sx), round(step.image.height * sy))
     if step.account_row:
         # Recent-login rows may move after each switch. Inspect just the calibrated
@@ -720,7 +750,8 @@ def _direct_or_library(profile: NativeProfile, login: int, game_window: Callable
 
 
 def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int | None], *,
-                          shared_desktop: bool = False, background: bool = False, focus=None) -> int:
+                          shared_desktop: bool = False, background: bool = False, focus=None,
+                          menu_fallback: Callable[[LauncherStep, LauncherStep, int], int] | None = None) -> int:
     """Launch through the calibrated UI. The caller must verify the in-game UID before crafting."""
     import pywintypes
 
@@ -780,7 +811,7 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
     replay = None
     if background:
         from agent.native_launcher_replay import BackgroundLauncherReplay
-        replay = BackgroundLauncherReplay(focus) if focus is not None else BackgroundLauncherReplay()
+        replay = BackgroundLauncherReplay(focus, menu_fallback=menu_fallback)
     account_selected = False
     request_sent = False
     recorded_library_phase = False
@@ -837,6 +868,9 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                         if replay is not None:
                             next_step = profile.steps[i + 1] if i + 1 < len(profile.steps) else None
                             matched = replay.click(profile.steps[i], next_step, check_input)
+                            if (not matched and menu_fallback is not None and wegame_login and i > 0
+                                    and profile.steps[i - 1].wegame_avatar and not login_dialog_open()):
+                                matched = replay.try_avatar_switch(profile.steps[i], next_step, check_input)
                         else:
                             matched = click_if_matches(profile.steps[i], check_input)
                         if matched:

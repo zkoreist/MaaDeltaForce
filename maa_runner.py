@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.request
 from contextlib import ExitStack
+from functools import partial
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -582,8 +583,21 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                         raise RuntimeError("已请求停止本轮启动")
                     return game_window()
 
-                hwnd = launch_native_profile(profile, checked_game_window if args.native_foreground_entry else game_window,
-                                             background=True, focus=launch_focus)
+                if args.native_foreground_entry and any(s.wegame_avatar for s in profile.steps):
+                    from agent.native_foreground_entry import ForegroundEntryBusy
+                    from agent.wegame_menu_worker import replay_menu_isolated
+
+                    try:
+                        hwnd = launch_native_profile(
+                            profile, checked_game_window, background=True, focus=launch_focus,
+                            menu_fallback=partial(replay_menu_isolated, profile.launcher, should_stop))
+                    except ForegroundEntryBusy:
+                        require_stopped_game()
+                        print("[Runner] WeGame 切号需要前台协助，将在桌面空闲后重新检查", flush=True)
+                        return AccountRunExit.DESKTOP_UNAVAILABLE
+                else:
+                    hwnd = launch_native_profile(profile, checked_game_window if args.native_foreground_entry else game_window,
+                                                 background=True, focus=launch_focus)
             else:
                 hwnd = launch_native_profile(profile, game_window, shared_desktop=True)
         else:
@@ -594,7 +608,7 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         orchestrator.native_uid = profile.uid
         if args.native_background:
             native_client.wait_for_background(launch_focus)
-            native_client.fit_background_window()
+            native_client.fit_background_window(resource, cancelled=should_stop)
             visit_guard = native_client.require_background
         elif args.native_sleep_between_visits:
             native_client.wait_for_foreground()

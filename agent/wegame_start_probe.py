@@ -36,7 +36,7 @@ def private_ocr_resource(root: Path):
 
 
 def _read_proof(wegame, hwnd, tile_point, start_point):
-    from agent.wegame_binding_controls import BindingControls, game_heading
+    from agent.wegame_binding_controls import BindingControls, game_start_controls
 
     class LibraryProbe(BindingControls):
         def _page(self, hwnd, *, restore=True):
@@ -49,11 +49,10 @@ def _read_proof(wegame, hwnd, tile_point, start_point):
         if not point or max(abs(a - b) for a, b in zip(point, start_point)) > 3:
             return None
         page = controls.last_page
-        heading = game_heading(page)
-        if not heading:
-            return None
-        box = (heading.x, heading.y, heading.x + heading.w, heading.y + heading.h)
-        return box, hashlib.sha256(page.image.crop(box).tobytes()).hexdigest()
+        controls_found = game_start_controls(page)
+        if controls_found and controls_found[0] == point:
+            return _pixel_proof(page.image, controls_found[1])
+        return None
 
 
 def _read_login_proof(wegame, hwnd, row_image, row_point, button_point):
@@ -88,8 +87,7 @@ def _read_login_proof(wegame, hwnd, row_image, row_point, button_point):
                 or second[1].text != hits[0].text or second[1].point != first[1].point):
             return None
         page, number = second
-        box = number.x, number.y, number.x + number.w, number.y + number.h
-        return box, hashlib.sha256(page.image.crop(box).tobytes()).hexdigest()
+        return _pixel_proof(page.image, (number.box,))
 
 
 def read_login_proof(wegame, hwnd, row_image, row_point, button_point):
@@ -119,12 +117,16 @@ def _run_probe(mode, wegame, hwnd, source_point, target_point, data=None):
     return json.loads(result.stdout)
 
 
+def _pixel_proof(image, boxes):
+    return [(box, hashlib.sha256(image.crop(box).tobytes()).hexdigest()) for box in boxes]
+
+
 def heading_matches(frame, proof):
-    if not proof:
-        return False
-    box, digest = proof
-    return (0 <= box[0] < box[2] <= frame.width and 0 <= box[1] < box[3] <= frame.height
-            and hashlib.sha256(frame.crop(box).tobytes()).hexdigest() == digest)
+    return bool(proof) and all(
+        0 <= box[0] < box[2] <= frame.width and 0 <= box[1] < box[3] <= frame.height
+        and hashlib.sha256(frame.crop(box).tobytes()).hexdigest() == digest
+        for box, digest in proof
+    )
 
 
 if __name__ == "__main__":

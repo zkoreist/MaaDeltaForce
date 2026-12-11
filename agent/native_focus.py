@@ -63,6 +63,13 @@ class LaunchFocus:
             if self._pending and self._previous and _window_identity(win32gui.GetForegroundWindow()) == self._previous:
                 self._last_input = win32api.GetLastInputInfo()
 
+    def after_menu_switch(self, returned_tick: int) -> None:
+        """Accept only input already accounted for by the completed foreground loan."""
+        with self._lock:
+            if not self._pending or win32api.GetLastInputInfo() != returned_tick:
+                raise RuntimeError("WeGame 切号归还前台时检测到新的输入，已暂停本轮")
+            self._last_input = returned_tick
+
     def _check_input(self):
         if self._last_input is None or win32api.GetLastInputInfo() != self._last_input:
             raise RuntimeError("启动器或游戏切到前台时检测到用户输入，已暂停本轮")

@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import maa_runner
 from agent import native_background_controller, native_client, native_launcher, native_power
@@ -22,7 +22,7 @@ class NativeRunnerTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         account_paths = partial(AccountPaths, project_root=self.root)
         account_paths(1).user_config.write_text("{}\n", encoding="utf-8")
-        self.profile = SimpleNamespace(uid="12345678901234567890")
+        self.profile = SimpleNamespace(uid="12345678901234567890", steps=())
         self.bound = Mock(hwnd=42)
         self.read_uid = Mock(return_value=self.profile.uid)
         self.run_cycle = Mock(return_value=([1200], set(), set()))
@@ -158,7 +158,7 @@ class NativeRunnerTests(unittest.TestCase):
         focus = self.launch.call_args.kwargs["focus"]
         self.launch.assert_called_once_with(self.profile, native_client.game_window, background=True, focus=focus)
         self.bound.wait_for_background.assert_called_once_with(focus)
-        self.bound.fit_background_window.assert_called_once_with()
+        self.bound.fit_background_window.assert_called_once_with(ANY, cancelled=ANY)
         self.bound.finish.assert_called_once_with(self.tasker, background=True)
         background.assert_called_once_with(self.bound)
         self.bound.require_foreground.assert_not_called()
@@ -192,6 +192,36 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertIsNot(after.kwargs["attempted_background"], after.kwargs["attempted_foreground"])
         background.assert_called_once_with(self.bound)
         self.run_cycle.assert_called_once()
+
+    def test_assisted_avatar_menu_waits_without_starting_game_or_consuming_slot(self):
+        from agent.native_foreground_entry import ForegroundEntryBusy
+
+        avatar, switch = Mock(wegame_avatar=True), Mock(wegame_avatar=False)
+        self.profile.launcher = Path("WeGame.exe")
+        self.profile.steps = (avatar, switch)
+
+        def try_menu(profile, checked, *, background, focus, menu_fallback):
+            self.assertTrue(background)
+            return menu_fallback(avatar, switch, 75)
+
+        self.launch.side_effect = try_menu
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch("agent.wegame_menu_worker.replay_menu_isolated", side_effect=ForegroundEntryBusy) as worker):
+            status, output = self.invoke("--native-background", "--native-foreground-entry")
+        self.assertEqual(status, AccountRunExit.DESKTOP_UNAVAILABLE, output)
+        launcher, stopped, first, second, hwnd = worker.call_args.args
+        self.assertEqual((launcher, first, second, hwnd), (self.profile.launcher, avatar, switch, 75))
+        self.assertFalse(stopped())
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.bound.wait_for_background.assert_not_called()
+
+    def test_avatar_menu_needs_explicit_foreground_entry_permission(self):
+        self.profile.steps = (Mock(wegame_avatar=True),)
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_background_controller, "NativeBackgroundController")):
+            status, output = self.invoke("--native-background")
+        self.assertEqual(status, AccountRunExit.FINISHED, output)
+        self.assertNotIn("menu_fallback", self.launch.call_args.kwargs)
 
     def test_interrupted_foreground_entry_preserves_client_and_slot(self):
         with (patch.object(native_power, "desktop_ready", return_value=True),

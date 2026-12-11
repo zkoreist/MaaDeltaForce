@@ -68,6 +68,19 @@ class AutoBindTests(unittest.TestCase):
                     self.learn(3)
                 self.controls.launch_account.assert_not_called()
 
+    def test_initially_expanded_menu_records_the_full_path_from_a_fresh_library(self):
+        menu = replace(self.prefix[0], point=(900, 25))
+        complete = (menu, *self.prefix)
+        for count in (1, 3):
+            with self.subTest(count=count):
+                rows = self.numbers[:count]
+                self.controls.open_accounts.side_effect = [(rows, self.prefix), *[(rows, complete)] * (count - 1)]
+                self.controls.learn_warm_prefix.reset_mock()
+                self.controls.learn_warm_prefix.return_value = complete
+                profiles = self.learn(count)
+                self.assertTrue(all(profile.steps == complete + self.steps for profile in profiles))
+                self.assertEqual(self.controls.learn_warm_prefix.call_count, int(count == 1))
+
     def test_changed_membership_and_duplicate_game_roles_do_not_continue(self):
         self.controls.open_accounts.side_effect = [(self.numbers[:3], self.prefix), (self.numbers[1:4], self.prefix)]
         with self.assertRaisesRegex(RuntimeError, "账号列表发生变化"):
@@ -125,8 +138,9 @@ class AutoBindTests(unittest.TestCase):
         self.mock_host()
         numbers = self.numbers[:3]
         visit_uids = []
-        def replay(profile, checked, *, background, focus):
+        def replay(profile, checked, *, background, focus, menu_fallback):
             self.assertTrue(background)
+            self.assertIs(menu_fallback, self.controls.replay_avatar_switch)
             self.assertFalse((native_profile_dir(1, self.root) / "profile.json").exists())
             visit_uids.append(profile.uid)
             return next(i for i, n in enumerate(numbers, 1) if self.roles[n] == profile.uid)

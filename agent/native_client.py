@@ -74,7 +74,7 @@ class NativeClient:
         self._foreground_lost = False
         self.background_error = ""
         self._launch_focus: LaunchFocus | None = None
-        self._resize_requested = False
+        self._resize_requests = 0
         self._managed_client_size: tuple[int, int] | None = None
         self.process = win32api.OpenProcess(win32con.SYNCHRONIZE | 0x1000, False, self.pid)
         try:
@@ -100,6 +100,10 @@ class NativeClient:
 
     def exited(self, timeout_ms: int) -> bool:
         return win32event.WaitForSingleObject(self.process, timeout_ms) == win32event.WAIT_OBJECT_0
+
+    def process_age(self) -> float:
+        created = win32process.GetProcessTimes(self.process)["CreationTime"]
+        return max(0., time.time() - created.timestamp())
 
     def _foreground_pid(self) -> int | None:
         foreground = win32gui.GetForegroundWindow()
@@ -185,59 +189,90 @@ class NativeClient:
         if self.background_error:
             raise RuntimeError(f"本轮后台输入已停止：{self.background_error}。请检查游戏后重试")
 
-    def fit_background_window(self) -> None:
+    def fit_background_window(self, resource=None, *, cancelled=lambda: False) -> None:
         """Fit only this visit's launched client, without moving/resuming/activating it."""
         if self._launch_focus is None:
             raise RuntimeError("只有本轮启动的后台游戏窗口可以调整尺寸")
-        self.fit_visit_window(self.require_background)
+        def check():
+            if cancelled():
+                raise RuntimeError("已停止等待本轮游戏启动")
+            self.check_window()
+            self.require_background()
+        if resource is not None:
+            from agent.native_binding_uid import wait_for_native_render
+            with physical_pixels():
+                wait_for_native_render(self, resource, check)
+        self.fit_visit_window(check)
 
-    def fit_visit_window(self, guard) -> None:
-        """Fit a window obtained from the caller's launch while its visit guard still holds."""
+    def fit_visit_window(self, guard, *, startup_retry: bool = False) -> tuple[int, int]:
+        """Fit the launched HWND before input, allowing the renderer to apply its startup mode."""
         from agent.native_launcher import _ensure_input_allowed
 
-        self.check_window()
-        guard()
-        _ensure_input_allowed(self.hwnd)
         with physical_pixels():
-            width, height = win32gui.GetClientRect(self.hwnd)[2:]
-            if fits_720p_canvas(width, height):
-                self._managed_client_size = (width, height)
-                return
-            scale = min(width // 16, height // 9)
-            if scale < 1 or self._resize_requested:
-                raise RuntimeError("无法将本轮游戏客户区调整到 16:9，请检查游戏显示模式")
-            target = (16 * scale, 9 * scale)
-            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
-            outer_w = right - left - width + target[0]
-            outer_h = bottom - top - height + target[1]
-            if outer_w < target[0] or outer_h < target[1]:
-                raise RuntimeError("无法确认游戏窗口边框尺寸，已停止调整")
-            flags = (win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
-                     | win32con.SWP_NOOWNERZORDER | win32con.SWP_ASYNCWINDOWPOS)
+            self.check_window()
             guard()
-            self._resize_requested = True
-            try:
-                # The game has its own input queue. Queue the resize on its
-                # thread so a hung or busy client cannot block this runner.
-                win32gui.SetWindowPos(self.hwnd, 0, 0, 0, outer_w, outer_h, flags)
-            except pywintypes.error as exc:
-                raise RuntimeError("Windows 未能调整游戏窗口，请检查启动权限和游戏显示模式") from exc
-            deadline = time.monotonic() + 4
+            _ensure_input_allowed(self.hwnd)
+            size = win32gui.GetClientRect(self.hwnd)[2:]
+            if self._managed_client_size is not None:
+                if size == self._managed_client_size:
+                    return size
+                if not startup_retry:
+                    raise RuntimeError("游戏客户区尺寸已改变，已停止调整")
+                self._managed_client_size = None
+
+            # Unreal can briefly accept a requested size and then restore its saved
+            # display mode. Reissue only after seeing the previous target attained.
+            target = None
+            pending = False
+            origin = None
             stable_since = None
+            previous = None
+            deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
+                self.check_window()
                 guard()
-                if (win32gui.GetClientRect(self.hwnd)[2:] == target
-                        and win32gui.GetWindowRect(self.hwnd)[:2] == (left, top)):
-                    if stable_since is None:
-                        stable_since = time.monotonic()
-                    elif time.monotonic() - stable_since >= 0.6:
-                        self._managed_client_size = target
-                        print(f"[Runner] 本轮游戏客户区已调整为 {target[0]}×{target[1]}", flush=True)
-                        return
-                else:
-                    stable_since = None
-                time.sleep(0.1)
-        self.background_error = f"游戏未在原位保持 {target[0]}×{target[1]} 客户区，请使用可调整尺寸的窗口模式"
+                now = time.monotonic()
+                width, height = win32gui.GetClientRect(self.hwnd)[2:]
+                window = win32gui.GetWindowRect(self.hwnd)
+                if origin is not None and window[:2] != origin:
+                    raise RuntimeError("调整尺寸期间游戏窗口已移动，已停止调整")
+                if pending and (width, height) == target:
+                    pending = False
+                if not pending and fits_720p_canvas(width, height):
+                    if previous != (width, height):
+                        stable_since = now
+                    if stable_since is not None and now - stable_since >= 3:
+                        self._managed_client_size = (width, height)
+                        if self._resize_requests:
+                            print(f"[Runner] 本轮游戏客户区已调整为 {width}×{height}", flush=True)
+                        return self._managed_client_size
+                elif not pending:
+                    scale = min(width // 16, height // 9)
+                    if scale < 1 or self._resize_requests >= 2:
+                        break
+                    target = (16 * scale, 9 * scale)
+                    left, top, right, bottom = window
+                    outer_w = right - left - width + target[0]
+                    outer_h = bottom - top - height + target[1]
+                    if outer_w < target[0] or outer_h < target[1]:
+                        raise RuntimeError("无法确认游戏窗口边框尺寸，已停止调整")
+                    flags = (win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
+                             | win32con.SWP_NOOWNERZORDER | win32con.SWP_ASYNCWINDOWPOS)
+                    self.check_window()
+                    guard()
+                    self._resize_requests += 1
+                    try:
+                        win32gui.SetWindowPos(self.hwnd, 0, 0, 0, outer_w, outer_h, flags)
+                    except pywintypes.error as exc:
+                        raise RuntimeError("Windows 未能调整游戏窗口，请检查启动权限和游戏显示模式") from exc
+                    pending = True
+                    origin = (left, top)
+                    request_deadline = now + 4
+                elif now >= request_deadline:
+                    break
+                previous = (width, height)
+                time.sleep(0.15)
+        self.background_error = "游戏未在原位保持 16:9 客户区，请使用可调整尺寸的窗口模式"
         raise RuntimeError(self.background_error)
 
     def _wait_background_exit(self, timeout_ms: int) -> bool:
