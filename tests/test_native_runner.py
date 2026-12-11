@@ -12,9 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import maa_runner
-from agent import native_client, native_launcher, native_power
+from agent import native_background_controller, native_client, native_launcher, native_power
 from agent.accounts import AccountPaths, AccountRunExit, ROTATION_PLAN_PREFIX
-from agent.actions import BlackSiteCraftOrchestrator
+from agent.actions import BlackSiteCraftOrchestrator, NativeBackgroundResponseError
 
 
 class NativeRunnerTests(unittest.TestCase):
@@ -145,6 +145,66 @@ class NativeRunnerTests(unittest.TestCase):
                   redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
                 maa_runner.main()
 
+    def test_background_visit_with_sleep_runs_while_user_is_busy(self):
+        forbidden = Mock(side_effect=AssertionError("后台模式访问了用户活动或全屏状态"))
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_power, "visit_can_start", forbidden),
+              patch.object(native_power, "keep_awake_for_visit", nullcontext),
+              patch.object(native_background_controller, "NativeBackgroundController") as background):
+            status, output = self.invoke("--native-background", "--native-sleep-between-visits")
+        self.assertEqual(status, AccountRunExit.FINISHED, output)
+        self.assertIn(ROTATION_PLAN_PREFIX, output)
+        self.assertTrue(self.tasker.post_task.call_args.args[1]["BlackSiteAutoCraftEntry"]["custom_action_param"]["native_background"])
+        self.launch.assert_called_once_with(self.profile, native_client.game_window, background=True)
+        self.bound.finish.assert_called_once_with(self.tasker, background=True)
+        background.assert_called_once_with(self.bound)
+        self.bound.require_foreground.assert_not_called()
+        self.bound.wait_for_foreground.assert_not_called()
+        self.controller.assert_not_called()
+        forbidden.assert_not_called()
+
+    def test_background_visit_defers_on_lock_and_preserves_slot(self):
+        with patch.object(native_power, "desktop_ready", return_value=False):
+            status, output = self.invoke("--native-background")
+        self.assertEqual(status, AccountRunExit.DESKTOP_UNAVAILABLE)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.launch.assert_not_called()
+
+    def test_background_running_job_stops_if_window_is_minimized(self):
+        self.tasker.post_task.side_effect = None
+        self.tasker.post_task.return_value = SimpleNamespace(status=SimpleNamespace(done=False, running=True, pending=False))
+        self.bound.require_background.side_effect = [None, None, RuntimeError("游戏最小化")]
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_background_controller, "NativeBackgroundController")):
+            status, output = self.invoke("--native-background")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH)
+        self.assertIn("游戏最小化", output)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.tasker.post_stop.assert_called_once()
+        self.bound.finish.assert_not_called()
+        self.controller.assert_not_called()
+
+    def test_unconfirmed_background_response_leaves_game_open_and_saves_no_plan(self):
+        self.run_cycle.side_effect = NativeBackgroundResponseError("后台点击后页面未响应")
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_background_controller, "NativeBackgroundController")):
+            status, output = self.invoke("--native-background")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.assertIn("未响应", output)
+        self.bound.finish.assert_not_called()
+
+    def test_background_flag_only_valid_for_managed_native_visits(self):
+        for args in ([], ["--controller", "native"], ["--env", "dev", "--controller", "native", "--finish-and-close"],
+                     ["--controller", "cloud", "--finish-and-close"]):
+            with (self.subTest(args=args), patch.object(sys, "argv", ["runner", *args, "--native-background"]),
+                  redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                maa_runner.main()
+        with (patch.object(sys, "argv", ["runner", "--controller", "native", "--finish-and-close", "--native-background"]),
+              patch.object(maa_runner, "_run_task", return_value=AccountRunExit.FINISHED) as run):
+            self.assertEqual(maa_runner.main(), AccountRunExit.FINISHED)
+            self.assertIsNone(run.call_args.args[0].rotation_loop_step)
+
     def run_local(self):
         status, output = self.invoke()
         self.load.assert_called_once_with(5, root=self.root)
@@ -194,12 +254,66 @@ class NativeClientExitTests(unittest.TestCase):
         self.game.pid = 123
         self.game.process = Mock()
         self.game._foreground_lost = False
+        self.game.background_error = ""
         self.post = self.enterContext(patch.object(native_client.win32gui, "PostMessage"))
         self.window = self.enterContext(patch.object(native_client, "game_window", return_value=42))
         self.pid = self.enterContext(patch.object(native_client.win32process, "GetWindowThreadProcessId", return_value=(1, 123)))
         self.wait = self.enterContext(patch.object(native_client.win32event, "WaitForSingleObject",
                                                   return_value=native_client.win32event.WAIT_TIMEOUT))
         self.tasker = Mock()
+
+    def test_background_guard_allows_other_foreground_process_and_latches_window_loss(self):
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_client.win32gui, "IsWindow", return_value=True),
+              patch.object(native_client.win32gui, "IsWindowVisible", return_value=True),
+              patch.object(native_client.win32gui, "IsIconic", return_value=False) as iconic,
+              patch.object(self.game, "_foreground_pid", return_value=456)):
+            self.game.require_background()
+            iconic.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "最小化"):
+                self.game.require_background()
+            iconic.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "最小化"):
+                self.game.require_background()
+
+    def test_game_regaining_foreground_latches_and_blocks_inputs_and_shutdown(self):
+        for foreground in (self.game.pid, None):
+            with (self.subTest(foreground=foreground), patch.object(self.game, "_background_window_error", return_value=""),
+                  patch.object(self.game, "_foreground_pid", return_value=foreground) as active):
+                self.game.background_error = ""
+                controller = native_background_controller.NativeBackgroundController(self.game)
+                self.assertFalse(controller.click_key(27))
+                active.return_value = 456
+                self.assertFalse(controller.click(10, 10))
+                with self.assertRaisesRegex(RuntimeError, "前台"):
+                    self.game.finish(self.tasker, background=True)
+                self.post.assert_not_called()
+
+    def test_startup_wait_yields_to_user_without_activating_or_posting_to_game(self):
+        with (patch.object(self.game, "_foreground_pid", side_effect=[self.game.pid, 456, 456]),
+              patch.object(self.game, "_background_window_error", return_value=""),
+              patch.object(native_client.time, "sleep") as sleep):
+            self.game.wait_for_background()
+        sleep.assert_called_once()
+        self.post.assert_not_called()
+
+    def test_background_guard_rejects_recycled_hwnd_and_locked_desktop(self):
+        for locked, expected in [(True, "锁定"), (False, "更换")]:
+            with (self.subTest(locked=locked), patch.object(native_power, "desktop_ready", return_value=not locked),
+                  patch.object(native_client.win32gui, "IsWindow", return_value=True)):
+                self.game.background_error = ""
+                self.pid.return_value = (1, 456)
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    self.game.require_background()
+
+    def test_background_exit_stops_when_window_changes_before_confirmation(self):
+        with (patch.object(self.game, "_wait_background_exit", return_value=False),
+              patch.object(native_client.win32gui, "IsWindowVisible", return_value=True),
+              patch.object(self.game, "require_background", side_effect=[None, RuntimeError("窗口已更换")])):
+            with self.assertRaisesRegex(RuntimeError, "更换"):
+                self.game.finish(self.tasker, background=True)
+        self.post.assert_called_once_with(42, native_client.win32con.WM_CLOSE, 0, 0)
+        self.tasker.post_task.assert_not_called()
 
     def test_owned_game_popup_is_valid_and_lost_foreground_latches(self):
         with patch.object(native_power, "desktop_ready", return_value=True), patch("win32gui.GetForegroundWindow", return_value=777):

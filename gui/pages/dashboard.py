@@ -499,15 +499,21 @@ class DashboardPage(ScrollArea):
         self.account_card.setVisible(self.state.qq_slots_supported)
         native = self.state.native_accounts
         local_client = self.state.gui_settings.get("controller") == "native"
+        background = self.state.native_background
+        local_mode = "后台（实验）" if background else "前台"
         self.hero_sub.setText(
-            "本地客户端前台收菜 · 按账号完工时间轮换 · 满仓保护"
+            f"本地客户端{local_mode}收菜 · 按账号完工时间轮换 · 满仓保护"
             if local_client else "MaaFramework + WebView2 后台云游戏自动化 · 实时联机最高时薪制造 · 满仓保护（方案 A）"
         )
         self.btn_native_profile.setVisible(native)
         self.btn_shell.setVisible(not local_client)
         self.btn_exit_cloud.setVisible(not local_client)
         hint = "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
-        if native:
+        if background:
+            hint = "打开 WeGame，保持窗口展开，可切回办公应用。到点按绑定账号的完工时间轮换，锁屏时等待解锁。"
+            if self.state.gui_settings.get("native_sleep_between_visits") is True:
+                hint += " 已开启定时唤醒。"
+        elif native:
             hint = "逐个绑定启动器步骤和角色 CN-UID。切号和收菜使用前台键鼠。"
             if self.state.gui_settings.get("native_sleep_between_visits") is True:
                 hint += " 已开启空闲收菜，循环会等键鼠空闲 5 分钟，每轮退游后预约唤醒。"
@@ -525,8 +531,9 @@ class DashboardPage(ScrollArea):
         self.combo_account.blockSignals(False)
         self.btn_rotate.setEnabled((multiple_accounts or native) and not self.state.is_running)
         self.btn_rotate_loop.setEnabled((multiple_accounts or native) and not self.state.is_running)
-        self.btn_enter.setEnabled(not self.state.is_running and not (native and count > 1))
-        self.btn_dry.setEnabled(not self.state.is_running and not (native and count > 1))
+        manual = not self.state.is_running and not background and not (native and count > 1)
+        self.btn_enter.setEnabled(manual)
+        self.btn_dry.setEnabled(manual)
 
         self.combo_env.blockSignals(True)
         self.combo_env.setCurrentIndex(1 if env == "dev" else 0)
@@ -552,7 +559,7 @@ class DashboardPage(ScrollArea):
 
         if self.state.is_release_mode or local_client:
             prefix = f"v{self.state.app_version}" if self.state.is_release_mode else env.upper()
-            mode_label = "本地客户端 · 前台" if local_client else "后台云游戏"
+            mode_label = f"本地客户端 · {local_mode}" if local_client else "后台云游戏"
             self.env_badge.setText(f"{prefix} · {mode_label}")
             self.env_badge.setStyleSheet(
                 badge_stylesheet("rgba(16, 185, 129, 0.16)", "#34D399", "rgba(16, 185, 129, 0.35)")
@@ -630,7 +637,7 @@ class DashboardPage(ScrollArea):
         self.progress_bar.setVisible(running)
         self.btn_loop.setEnabled(not running)
         self.btn_once.setEnabled(not running)
-        manual = not running and not (self.state.native_accounts and self.state.qq_account_count > 1)
+        manual = not running and not self.state.native_background and not (self.state.native_accounts and self.state.qq_account_count > 1)
         self.btn_dry.setEnabled(manual)
         self.btn_enter.setEnabled(manual)
         self.btn_exit_cloud.setEnabled(not running)

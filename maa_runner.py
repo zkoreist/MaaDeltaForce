@@ -291,9 +291,12 @@ def _check_cloud_shell_black_border(controller: Any) -> None:
         pass
 
 
-def _connect_controller_with_checks(args: argparse.Namespace, *, native_hwnd: int | None = None) -> tuple[Any, int]:
-    ctrl_obj, hwnd = create_controller(args, native_hwnd=native_hwnd)
+def _connect_controller_with_checks(args: argparse.Namespace, *, native_hwnd: int | None = None,
+                                    background_client=None) -> tuple[Any, int]:
+    ctrl_obj, hwnd = create_controller(args, native_hwnd=native_hwnd, background_client=background_client)
     if not ctrl_obj.post_connection().wait().succeeded:
+        if background_client is not None:
+            background_client.require_background()
         raise RuntimeError("控制器连接失败")
     ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
     if ctrl_mode == "cloud" and not args.test_image:
@@ -301,7 +304,17 @@ def _connect_controller_with_checks(args: argparse.Namespace, *, native_hwnd: in
     return ctrl_obj, hwnd
 
 
-def create_controller(args: argparse.Namespace, *, native_hwnd: int | None = None) -> tuple[Any, int]:
+def create_controller(args: argparse.Namespace, *, native_hwnd: int | None = None, background_client=None) -> tuple[Any, int]:
+    if getattr(args, "native_background", False):
+        from agent.native_background_controller import NativeBackgroundController
+
+        if args.controller != "native" or background_client is None:
+            raise RuntimeError("本地后台控制器需要先绑定本轮启动且已核验进程的游戏窗口")
+        ctrl = NativeBackgroundController(background_client)
+        if not ctrl.set_screenshot_target_short_side(720):
+            raise RuntimeError("本地后台控制器无法启用 720p 识别坐标")
+        print("[Runner] 使用本地后台窗口截图与定向键鼠消息")
+        return ctrl, background_client.hwnd
     if args.test_image:
         ctrl = StaticImageController(Path(args.test_image).resolve())
         ctrl.set_screenshot_target_short_side(720)
@@ -412,6 +425,8 @@ def main() -> int:
     parser.add_argument("--rotation-peer-due-at", type=float, help="其他轮换账号的最早唤醒时间戳")
     parser.add_argument("--native-sleep-between-visits", action="store_true",
                         help="本地空闲收菜：每轮完成后退出游戏，将下次到期时间交给桌面调度器")
+    parser.add_argument("--native-background", action="store_true",
+                        help="本地后台收菜：在已解锁桌面使用游戏窗口后台截图与定向输入")
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
     parser.add_argument(
         "--task",
@@ -441,6 +456,8 @@ def main() -> int:
         parser.error("--rotation-peer-due-at 需要 --rotation-loop-step")
     prod_cloud = args.env == "prod" and args.controller in (None, "cloud")
     native_rotation = args.env == "prod" and args.controller == "native" and args.finish_and_close
+    if args.native_background and not native_rotation:
+        parser.error("--native-background 仅用于 prod native 的 --finish-and-close")
     if args.native_sleep_between_visits and not (native_rotation and args.rotation_loop_step is not None):
         parser.error("--native-sleep-between-visits 仅用于 prod native 的 --finish-and-close 和 --rotation-loop-step")
     if (args.account_slot != DEFAULT_ACCOUNT_SLOT or strict) and not (prod_cloud or native_rotation):
@@ -503,6 +520,7 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
 
     orchestrator = BlackSiteCraftOrchestrator(account)
     native_client = None
+    visit_guard = None
     resource = Resource()
     resource.register_custom_action("BlackSiteFetchProfitsAction", BlackSiteFetchProfitsAction(account))
     resource.register_custom_action("BlackSiteCraftOrchestrator", orchestrator)
@@ -519,26 +537,38 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
 
         resources.enter_context(exclusive_native_rotation())
         profile = load_native_profile(account.slot, root=PROJECT_ROOT)
-        if args.native_sleep_between_visits:
-            from agent.native_power import keep_awake_for_visit, visit_can_start
+        if args.native_background or args.native_sleep_between_visits:
+            from agent.native_power import desktop_ready, keep_awake_for_visit, visit_can_start
 
             if game_process_running():
                 print("[Runner] 本会话已有游戏进程，将在游戏退出后重新检查")
                 return AccountRunExit.DESKTOP_UNAVAILABLE
-            if not visit_can_start():
+            if args.native_background and not desktop_ready():
+                print("[Runner] 桌面已锁定或断开，解锁后可进行本地后台收菜")
+                return AccountRunExit.DESKTOP_UNAVAILABLE
+            if not args.native_background and not visit_can_start():
                 print("[Runner] 桌面尚未空闲或已锁定，将在桌面可用时重新检查")
                 return AccountRunExit.DESKTOP_UNAVAILABLE
-            resources.enter_context(keep_awake_for_visit())
-            hwnd = launch_native_profile(profile, game_window, shared_desktop=True)
+            if args.native_sleep_between_visits:
+                resources.enter_context(keep_awake_for_visit())
+            if args.native_background:
+                hwnd = launch_native_profile(profile, game_window, background=True)
+            else:
+                hwnd = launch_native_profile(profile, game_window, shared_desktop=True)
         else:
             require_stopped_game()
             hwnd = launch_native_profile(profile, game_window)
         native_client = NativeClient(hwnd)
         resources.callback(native_client.release)
         orchestrator.native_uid = profile.uid
-        if args.native_sleep_between_visits:
+        if args.native_background:
+            native_client.wait_for_background()
+            visit_guard = native_client.require_background
+        elif args.native_sleep_between_visits:
             native_client.wait_for_foreground()
-            orchestrator.before_native_input = native_client.require_foreground
+            visit_guard = native_client.require_foreground
+        if visit_guard:
+            orchestrator.before_native_input = visit_guard
 
     stop_requested = False
 
@@ -558,7 +588,10 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         last_exc: Exception | None = None
         for attempt in range(1, max(1, int(max_attempts)) + 1):
             try:
-                if native_client is None:
+                if args.native_background:
+                    native_client.require_background()
+                    ctrl_obj, hwnd = _connect_controller_with_checks(args, background_client=native_client)
+                elif native_client is None:
                     ctrl_obj, hwnd = _connect_controller_with_checks(args)
                 else:
                     native_client.check_window()
@@ -629,6 +662,8 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                     cap_param["rotation_peer_due_at"] = args.rotation_peer_due_at
                 if native_client is not None:
                     cap_param["native_rotation"] = True
+                    if args.native_background:
+                        cap_param["native_background"] = True
                     if args.native_sleep_between_visits:
                         cap_param["native_sleep_between_visits"] = True
                 else:
@@ -644,8 +679,8 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         orchestrator.last_sleep_request = None
         if native_client is not None:
             native_client.check_window()
-            if args.native_sleep_between_visits:
-                native_client.require_foreground()
+            if visit_guard:
+                visit_guard()
         elif strict:
             window = _account_cloud_window(account.slot, exclusive=args.finish_and_close)
             if window is None or window[0] != hwnd:
@@ -657,9 +692,9 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 status = job.status
                 if status.done:
                     break
-                if args.native_sleep_between_visits:
+                if visit_guard:
                     try:
-                        native_client.require_foreground()
+                        visit_guard()
                     except RuntimeError:
                         tasker.post_stop().wait()
                         raise
@@ -670,7 +705,12 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 tasker.post_stop().wait()
                 return AccountRunExit.UNSAFE_TO_SWITCH
             if native_client is not None:
-                if args.native_sleep_between_visits:
+                if args.native_background:
+                    if orchestrator.last_cycle_status == AccountRunExit.UNSAFE_TO_SWITCH:
+                        return AccountRunExit.UNSAFE_TO_SWITCH
+                    native_client.require_background()
+                    native_client.finish(tasker, background=True)
+                elif args.native_sleep_between_visits:
                     native_client.finish(tasker, shared_desktop=True)
                 else:
                     native_client.finish(tasker)

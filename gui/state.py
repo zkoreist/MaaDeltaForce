@@ -116,6 +116,7 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "native_account_count": 1,
     "native_account_slot": DEFAULT_ACCOUNT_SLOT,
     "native_sleep_between_visits": False,
+    "native_background": False,
 }
 
 ACCOUNT_RUN_LABELS = {
@@ -415,6 +416,27 @@ class FastPreviewWorker(QThread):
 
     def run(self) -> None:
         try:
+            if self.controller == "native-background":
+                from agent.native_background import capture_background_client
+                from agent.native_client import NativeClient, game_window
+                from agent.native_power import desktop_ready
+
+                hwnd = game_window()
+                if not hwnd or not desktop_ready():
+                    self.failed.emit("等待已解锁的桌面和本地游戏窗口")
+                    return
+                client = NativeClient(hwnd)
+                try:
+                    frame = capture_background_client(hwnd)
+                    client.check_window()
+                    if not desktop_ready():
+                        self.failed.emit("Windows 会话已锁定")
+                        return
+                    self.frame_ready.emit(QImage(frame.tobytes(), *frame.size, frame.width * 3,
+                                                 QImage.Format.Format_RGB888).copy())
+                finally:
+                    client.release()
+                return
             hwnd = _find_preview_hwnd(self.env_name, self.controller, self.account.slot)
             if not hwnd:
                 self.failed.emit("未检测到目标窗口")
@@ -591,6 +613,7 @@ class AppState(QObject):
         self._rotation_next_run_at: float | None = None
         self._rotation_wake_at: float | None = None
         self._native_idle_loop = False
+        self._background_rotation = False
         self._native_wake_timer: NativeWakeTimer | None = None
         self._native_wake_warning = False
         self._rotation_nav_retries: dict[int, int] = {}
@@ -652,6 +675,10 @@ class AppState(QObject):
     @property
     def native_accounts(self) -> bool:
         return self.qq_slots_supported and self.gui_settings.get("controller") == "native"
+
+    @property
+    def native_background(self) -> bool:
+        return self.native_accounts and self.gui_settings.get("native_background") is True
 
     @property
     def qq_account_count(self) -> int:
@@ -956,7 +983,7 @@ class AppState(QObject):
         env = str(self.gui_settings.get("env", "prod"))
         ctrl = str(self.gui_settings.get("controller", "auto"))
         account = self.account
-        worker = FastPreviewWorker(env, ctrl, account, parent=self)
+        worker = FastPreviewWorker(env, "native-background" if self.native_background else ctrl, account, parent=self)
         self._track_worker(worker)
 
         def on_frame(img: QImage) -> None:
@@ -972,6 +999,9 @@ class AppState(QObject):
         worker.start()
 
     def capture_now(self, *, silent: bool = False) -> None:
+        if self.native_background:
+            self.capture_preview_frame()
+            return
         if self.native_accounts and self.rotation_running and (
             self._runner_task is None or self._runner_task.slot != self.account_slot
         ):
@@ -1043,13 +1073,16 @@ class AppState(QObject):
         ):
             from agent.native_launcher import native_profile_dir
             bound = (native_profile_dir(slot, PROJECT_ROOT) / "profile.json").is_file()
-            if self.qq_account_count > 1 or bound or (
+            if self.qq_account_count > 1 or bound or self.native_background or (
                 task_name.endswith("LoopEntry") and self.gui_settings.get("native_sleep_between_visits") is True
             ):
                 is_profit = task_name in ("BlackSiteProfitLoopEntry", "BlackSiteProfitCraftEntry")
                 entry = "BlackSiteProfitCraftEntry" if is_profit else "BlackSiteAutoCraftEntry"
                 self.start_qq_rotation(entry, loop=task_name.endswith("LoopEntry"), only_slot=slot)
                 return
+        if self.native_background:
+            self.toast_requested.emit("info", "本地后台收菜", "请使用已绑定账号的收菜或轮换按钮")
+            return
         if self.native_accounts and self.qq_account_count > 1:
             self.toast_requested.emit("info", "本地多账号模式", "请使用收菜或轮换按钮，从启动器进入并核对当前账号")
             return
@@ -1058,6 +1091,10 @@ class AppState(QObject):
         if self.qq_slots_supported and self.qq_account_count > 1:
             task_label = f"账号 {slot} · {task_label}"
         self._start_tasks([*prep, RunnerTask(slot, task_name, task_label, dry_run=dry_run)])
+
+    def start_native_background_probe(self) -> None:
+        if self.native_accounts and not self.is_running:
+            self._start_tasks([RunnerTask(self.account_slot, "NativeBackgroundProbe", "检测后台画面与页面切换")])
 
     def start_qq_rotation(self, task_name: str, *, loop: bool = False, only_slot: int | None = None) -> None:
         if self.is_running or not self.qq_slots_supported or (not self.native_accounts and self.qq_account_count < 2):
@@ -1080,6 +1117,7 @@ class AppState(QObject):
         self._rotation_task_name = task_name
         self._rotation_slots = tuple(range(1, self.qq_account_count + 1)) if only_slot is None else (only_slot,)
         self._batch_results = {}
+        self._background_rotation = self.native_background
         if loop:
             self._rotation_schedule = RotationSchedule(self.qq_account_count, only_slot=only_slot)
             self._native_idle_loop = self.native_accounts and self.gui_settings.get("native_sleep_between_visits") is True
@@ -1127,7 +1165,7 @@ class AppState(QObject):
             return
         slot, due_at = upcoming
         if due_at <= now:
-            if self._native_idle_loop and not self._desktop_available_for_visit(slot, now):
+            if (self._native_idle_loop or self._background_rotation) and not self._desktop_available_for_visit(slot, now):
                 return
             self._cancel_native_wake()
             self._rotation_wake_at = None
@@ -1155,17 +1193,18 @@ class AppState(QObject):
         if not native_power.desktop_ready():
             self._wait_for_desktop(slot, now + 3, "等待 Windows 会话解锁或恢复连接")
             return False
-        idle = native_power.idle_seconds()
-        if idle is None:
-            self._wait_for_desktop(slot, now + 10, "等待 Windows 提供桌面空闲状态")
-            return False
-        if idle < native_power.DESKTOP_IDLE_SECONDS:
-            retry_at = now + max(1, native_power.DESKTOP_IDLE_SECONDS - idle)
-            self._wait_for_desktop(slot, retry_at, "等待键鼠空闲 5 分钟", wake=True)
-            return False
-        if native_power.display_in_use():
-            self._wait_for_desktop(slot, now + 10, "等待全屏、演示或显示占用结束")
-            return False
+        if not self._background_rotation:
+            idle = native_power.idle_seconds()
+            if idle is None:
+                self._wait_for_desktop(slot, now + 10, "等待 Windows 提供桌面空闲状态")
+                return False
+            if idle < native_power.DESKTOP_IDLE_SECONDS:
+                retry_at = now + max(1, native_power.DESKTOP_IDLE_SECONDS - idle)
+                self._wait_for_desktop(slot, retry_at, "等待键鼠空闲 5 分钟", wake=True)
+                return False
+            if native_power.display_in_use():
+                self._wait_for_desktop(slot, now + 10, "等待全屏、演示或显示占用结束")
+                return False
         try:
             if game_process_running():
                 self._wait_for_desktop(slot, now + 15, "等待已打开的本地游戏退出")
@@ -1206,7 +1245,9 @@ class AppState(QObject):
     def _start_runner(self, task: RunnerTask) -> None:
         self._rotation_next_run_at = None
         args = ["-X", "utf8", "-u", str(PROJECT_ROOT / "maa_runner.py"), "--account-slot", str(task.slot)]
-        if task.close_shell:
+        if task.name == "NativeBackgroundProbe":
+            args = ["-X", "utf8", "-u", "-m", "agent.native_background_probe"]
+        elif task.close_shell:
             args.append("--close-existing-shell")
         else:
             try:
@@ -1236,6 +1277,8 @@ class AppState(QObject):
                 args.append("--dry-run")
             if task.rotation:
                 args.append("--finish-and-close")
+                if self._background_rotation:
+                    args.append("--native-background")
                 if self._rotation_schedule is not None:
                     args.extend(["--rotation-loop-step", str(self._rotation_nav_retries.get(task.slot, 0))])
                     if self._native_idle_loop:
@@ -1374,7 +1417,7 @@ class AppState(QObject):
                     pass
             schedule = self._rotation_schedule
             if result == AccountRunExit.DESKTOP_UNAVAILABLE:
-                if self._native_idle_loop:
+                if schedule is not None and (self._native_idle_loop or self._background_rotation):
                     self._wait_for_desktop(task.slot, time.time() + 3, "桌面状态已改变，等待重新检查")
                     return
                 result = AccountRunExit.UNSAFE_TO_SWITCH
@@ -1416,6 +1459,7 @@ class AppState(QObject):
     def _finish_tasks(self, *, stopped: bool = False, interrupted: bool = False) -> None:
         self._cancel_native_wake()
         self._native_idle_loop = False
+        self._background_rotation = False
         self._native_wake_warning = False
         self._pending_tasks.clear()
         self._after_tasks = None

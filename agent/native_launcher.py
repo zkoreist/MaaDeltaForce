@@ -1,14 +1,12 @@
 """Replay calibrated, visible controls in the local Windows game launcher."""
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import io
 import json
 import os
 import re
 import subprocess
-import struct
 import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
@@ -22,6 +20,7 @@ from PIL import Image
 from PySide6.QtCore import QLockFile
 
 from agent.accounts import AccountPaths, MAX_ACCOUNT_SLOTS, PROJECT_ROOT
+from agent.native_background import bitmap_rgb, physical_pixels as _physical_pixels
 
 
 PATCH_SIZE = (96, 40)
@@ -193,21 +192,6 @@ def validate_native_profiles(count: int, root: Path = PROJECT_ROOT) -> dict[int,
     return profiles
 
 
-@contextmanager
-def _physical_pixels():
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    set_context = user32.SetThreadDpiAwarenessContext
-    set_context.argtypes = [ctypes.c_void_p]
-    set_context.restype = ctypes.c_void_p
-    previous = set_context(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-    if not previous:
-        raise OSError("无法读取物理屏幕坐标")
-    try:
-        yield
-    finally:
-        set_context(previous)
-
-
 def _window_exe(hwnd: int) -> Path:
     import win32api
     import win32process
@@ -251,10 +235,17 @@ def _ensure_input_allowed(hwnd: int) -> None:
         raise
 
 
+def _wegame_webhelper(exe: Path) -> bool:
+    return exe.name.lower() == "browser.exe" and exe.parent.name.lower() in {"qbblink", "qbblinktrial"}
+
+
 def _launcher_window(exe: Path, launcher: Path) -> bool:
     name, parent = exe.name.lower(), exe.parent.name.lower()
     if exe == launcher:
         return True
+    if _wegame_webhelper(exe):
+        target = _shortcut_command(launcher)[0] if launcher.suffix.lower() == ".lnk" else launcher
+        return target.name.lower() == "wegame.exe" and target.resolve().parent == exe.parent.parent
     return (name == "wegame.exe" or (name == "launcher.exe" and parent == "wegamelauncher")
             or (name == "client.exe" and parent == "tcls"))
 
@@ -278,15 +269,7 @@ def _grab_rect(x: int, y: int, w: int, h: int) -> Image.Image:
             win32gui.BitBlt(mem, 0, 0, w, h, desktop, x, y, win32con.SRCCOPY)
         finally:
             win32gui.SelectObject(mem, old)
-        # Explicit top-down BGRA avoids depending on desktop bitmap depth/row order.
-        header = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-        pixels = ctypes.create_string_buffer(w * h * 4)
-        get_bits = ctypes.WinDLL("gdi32", use_last_error=True).GetDIBits
-        get_bits.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
-                             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
-        if get_bits(int(mem), int(bitmap), 0, h, pixels, header, 0) != h:
-            raise OSError("无法截取启动器按钮")
-        return Image.frombytes("RGB", (w, h), pixels.raw, "raw", "BGRX")
+        return bitmap_rgb(mem, bitmap, w, h)
     finally:
         win32gui.DeleteObject(bitmap)
         win32gui.DeleteDC(mem)
@@ -532,12 +515,13 @@ def _start_launcher(path: Path) -> None:
         raise
 
 
-def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int | None], *, shared_desktop: bool = False) -> int:
+def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int | None], *,
+                          shared_desktop: bool = False, background: bool = False) -> int:
     """Launch through the calibrated UI. The caller must verify the in-game UID before crafting."""
     import pywintypes
 
     def checked_game_window() -> int | None:
-        if shared_desktop:
+        if shared_desktop or background:
             from agent.native_power import desktop_ready
             if not desktop_ready():
                 raise RuntimeError("桌面已锁定或会话已断开，已停止操作启动器。请检查游戏状态，然后重新开始循环")
@@ -567,8 +551,14 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
     if any(not _launcher_window(step.exe, profile.launcher) for step in profile.steps):
         raise ValueError("配置包含其他应用的窗口，请重新录制启动器")
     starts = _entry_points(profile.steps)
+    replay = None
+    if background:
+        from agent.native_launcher_replay import BackgroundLauncherReplay
+        replay = BackgroundLauncherReplay()
     with _physical_pixels():
         if not any(_matching_windows(profile.steps[i]) for i in starts):
+            if background:
+                raise RuntimeError("请先手动打开 WeGame 并停留在已校准的起始页，后台模式只复用已打开的启动器")
             _start_launcher(profile.launcher)
         index = 0
         while index < len(profile.steps):
@@ -580,10 +570,17 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                 clicked = None
                 for i in candidates:
                     try:
-                        if click_if_matches(profile.steps[i], checked_game_window):
+                        if replay is not None:
+                            next_step = profile.steps[i + 1] if i + 1 < len(profile.steps) else None
+                            matched = replay.click(profile.steps[i], next_step, checked_game_window)
+                        else:
+                            matched = click_if_matches(profile.steps[i], checked_game_window)
+                        if matched:
                             clicked = i
                             break
-                    except pywintypes.error:
+                    except pywintypes.error as exc:
+                        if background:
+                            raise RuntimeError(f"后台启动器第 {i + 1} 步读取窗口或投递消息失败，已暂停轮换") from exc
                         continue
                 if clicked is not None:
                     index = clicked + 1
@@ -591,6 +588,8 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                 time.sleep(0.35)
             else:
                 labels = " 或 ".join(str(i + 1) for i in candidates)
+                if background:
+                    raise RuntimeError(f"后台启动器第 {labels} 步未确认画面变化或按钮未匹配，已暂停轮换")
                 raise RuntimeError(f"启动器第 {labels} 步未匹配，请检查登录状态、遮挡和已校准的按钮")
             time.sleep(0.35)
         deadline = time.monotonic() + GAME_START_TIMEOUT

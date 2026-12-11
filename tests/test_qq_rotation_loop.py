@@ -134,6 +134,54 @@ class RotationLoopTests(unittest.TestCase):
         self.finish()
         self.assertEqual(self.launched_slots()[-1], 2)
 
+    def test_background_five_accounts_run_while_busy_then_wait_for_unlock(self) -> None:
+        ready, idle, display, timer = self.enable_idle_rotation()
+        self.state.save_gui_settings({"native_background": True})
+        self.state.set_qq_account_count(5)
+        idle.return_value = 0
+        display.return_value = True
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        for slot in range(1, 6):
+            self.assertIn("--native-background", self.start.call_args.args[1])
+            self.finish(ready_in=100 * slot)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4, 5])
+        timer.assert_called_once_with(self.clock.return_value + 100)
+        ready.return_value = False
+        self.tick_after(100)
+        self.assertIn("解锁", self.state.rotation_summary)
+        ready.return_value = True
+        self.game_running.return_value = True
+        self.tick_after(3)
+        self.assertIn("游戏退出", self.state.rotation_summary)
+        self.game_running.return_value = False
+        self.tick_after(15)
+        self.assertEqual(self.launched_slots(), [1, 2, 3, 4, 5, 1])
+        idle.assert_not_called()
+        display.assert_not_called()
+
+    def test_background_single_run_requires_binding_and_never_routes_cloud(self) -> None:
+        self.state.save_gui_settings({"controller": "native", "native_background": True})
+        self.state.set_qq_account_count(1)
+        self.state.start_maa_task(self.ENTRY, "收菜")
+        self.state.start_maa_task(self.ENTRY, "仅识别", dry_run=True)
+        self.start.assert_not_called()
+        with patch("agent.native_launcher.load_native_profile"):
+            self.state.start_maa_task(self.ENTRY, "收菜")
+        self.assertIn("--native-background", self.start.call_args.args[1])
+        self.assertNotIn("--native-sleep-between-visits", self.start.call_args.args[1])
+        self.finish(ready_in=None)
+        self.state.save_gui_settings({"controller": "cloud"})
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.assertNotIn("--native-background", self.start.call_args.args[1])
+
+    def test_probe_runs_without_a_binding_or_a_craft_task(self) -> None:
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.start_native_background_probe()
+        self.assertEqual(self.start.call_args.args[1][-2:], ["-m", "agent.native_background_probe"])
+        self.assertFalse(self.state.rotation_running)
+        self.state.start_native_background_probe()
+        self.start.assert_called_once()
+
     def test_unsupported_wake_still_runs_after_manual_resume(self) -> None:
         _, _, _, timer = self.enable_idle_rotation()
         timer.side_effect = OSError("wake timers unavailable")

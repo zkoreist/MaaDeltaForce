@@ -53,6 +53,15 @@ class NativeLauncherTests(unittest.TestCase):
             self.save(1, "987654321", featureless)
         self.assertEqual(native.load_native_profile(1, self.root).uid, self.profile.uid)
 
+    def test_wegame_library_webhelper_must_belong_to_selected_install(self) -> None:
+        helper = self.root / "qbblinktrial" / "browser.exe"
+        self.assertTrue(native._launcher_window(helper, self.exe))
+        shortcut = self.root / "WeGame.lnk"
+        with patch.object(native, "_shortcut_command", return_value=(self.exe, "", self.root)):
+            self.assertTrue(native._launcher_window(helper, shortcut))
+        self.assertFalse(native._launcher_window(helper, self.root / "other" / "wegame.exe"))
+        self.assertFalse(native._launcher_window(self.root / "browser.exe", self.exe))
+
     def test_saved_manifest_rejects_paths_outside_slot(self) -> None:
         self.save(1, self.profile.uid)
         path = native.native_profile_dir(1, self.root) / "profile.json"

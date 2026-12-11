@@ -63,6 +63,10 @@ class NativeIdentityError(RuntimeError):
     """本地客户端未能确认预期游戏身份。"""
 
 
+class NativeBackgroundResponseError(RuntimeError):
+    """目标游戏未显示后台操作的预期结果。"""
+
+
 class SecurityVerifyRequiredError(RuntimeError):
     """交易处购买触发账号安全验证（如 G.T.I. SECURITY 扫码解锁），需立即中止本轮避免加重风控。"""
 
@@ -857,7 +861,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             pass
 
     def _claim_completed_department(
-        self, context: Context, dep: str, click_pt: list[int], webhook_url: str = ""
+        self, context: Context, dep: str, click_pt: list[int], webhook_url: str = "", *, background: bool = False
     ) -> tuple[bool, str]:
         """
         安全领取已完成部门产物，带瞬时顶部 Toast 检测与主界面状态双保险复核：
@@ -900,12 +904,16 @@ class BlackSiteCraftOrchestrator(CustomAction):
         if not full_hint:
             full_hint = self._check_stash_full(context, dash_img)
 
+        if background and not self._is_on_craft_page(context, dash_img):
+            raise NativeBackgroundResponseError("领取后无法确认制造总览")
         new_state, raw_info = self._scan_department_status(context, dash_img, dep)
         if new_state == -2:
             self._clear_stash_alert_if_resolved(dep)
             print(f"[MaaCraft] {label} 领取成功（当前已变为空闲中）")
             return True, ""
 
+        if background and not full_hint:
+            raise NativeBackgroundResponseError("后台点击后未见领取结果或满仓提示")
         reason = full_hint or f"领取后仍未变为空闲（{raw_info}，疑似仓库空间不足）"
         self._notify_stash_full(dep, reason, webhook_url=webhook_url)
         return False, reason
@@ -961,6 +969,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self, context: Context, params: dict[str, Any], cycle_idx: int
     ) -> tuple[list[int], set[str], set[str]]:
         dry_run = bool(params.get("dry_run", False))
+        background = bool(params.get("native_background"))
         use_profit_plan = bool(params.get("use_profit_plan", False))
         refresh_profit = bool(params.get("refresh_profit", True)) if cycle_idx == 0 else True
         profit_level = params.get("profit_level", "all")
@@ -999,6 +1008,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
             if not self._is_on_craft_page(context, img):
                 if finish_and_close or params.get("native_rotation"):
                     self._check_game_entry_screen(context, img, webhook_url=webhook_url, check_start_login=finish_and_close)
+                if background:
+                    raise NativeBackgroundResponseError("后台导航后未能识别制造总览")
                 raise RuntimeError("无法进入特勤处制造主页面，请检查游戏画面")
 
         if params.get("native_rotation"):
@@ -1048,12 +1059,16 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
             dash_img = self._ensure_back_on_craft_page(context)
             if not self._is_on_craft_page(context, dash_img):
+                if background:
+                    raise NativeBackgroundResponseError("操作制造台前无法确认制造总览")
                 print(f"[MaaCraft] ⚠️ 无法回到特勤处主界面，中止 {DEPARTMENT_LABELS[dep]} 处理")
                 failed_deps.add(dep)
                 break
 
             if state == -1:
-                claimed_ok, _ = self._claim_completed_department(context, dep, click_pt, webhook_url=webhook_url)
+                claimed_ok, _ = self._claim_completed_department(
+                    context, dep, click_pt, webhook_url=webhook_url, background=background
+                )
                 if claimed_ok:
                     state = -2
                     live_status[dep] = (-2, "claimed")
@@ -1083,6 +1098,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         f"{target} ({meta})"
                     )
                     if not self._enter_department_list(context, dep, click_pt):
+                        if background:
+                            raise NativeBackgroundResponseError("后台点击后未能进入制造台列表")
                         navigation_failed_deps.add(dep)
                         break
                     self._last_confirmed_craft = None
@@ -1125,6 +1142,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         final_img = self._ensure_back_on_craft_page(context)
         if not self._is_on_craft_page(context, final_img):
+            if background:
+                raise NativeBackgroundResponseError("本轮结束后无法确认已返回制造总览")
             raise RuntimeError("本轮结束后无法返回特勤处主页面，停止读取制造台状态")
         final_status = self._scan_all_departments(context, final_img)
         self._save_bench_state(final_status, stash_full_deps=stash_full_deps)
@@ -1283,7 +1302,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     wait = self._cycle_wait(params, remain_times, stash_full, failed)
                     next_run_at = time.time() + wait.next_visit_delay
                     peer_due = params.get("rotation_peer_due_at", 0.0)
-                    keep_online = not params.get("native_sleep_between_visits") and not wait.should_exit
+                    exit_after_visit = params.get("native_sleep_between_visits") or params.get("native_background")
+                    keep_online = not exit_after_visit and not wait.should_exit
                     if keep_online and (peer_due is None or next_run_at < peer_due):
                         self._sleep_with_keepalive(context, wait.wait_sec, int(params.get("keepalive_interval", 180)))
                         # 系统休眠或时钟调整可能让其他账号在等待期间也已到期。
@@ -1295,6 +1315,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         "nav_retries": min(2, self._consecutive_nav_retries),
                     }
                     break
+        except NativeBackgroundResponseError as exc:
+            print(f"[MaaCraft] {exc}，暂停后台轮换")
+            self.last_cycle_status = AccountRunExit.UNSAFE_TO_SWITCH
         except NativeIdentityError as exc:
             print(f"[MaaCraft] 账号 {self.account.slot}：{exc}，请检查本地启动器登录及 UID 绑定")
             self.last_cycle_status = AccountRunExit.NEEDS_LOGIN

@@ -11,7 +11,7 @@ from maa.toolkit import Toolkit
 
 import test_native_maa as fixtures
 from agent.accounts import AccountRunExit
-from agent.actions import BlackSiteCraftOrchestrator, CycleWait, NATIVE_ENTRY_OVERRIDE
+from agent.actions import BlackSiteCraftOrchestrator, CycleWait, NATIVE_ENTRY_OVERRIDE, NativeBackgroundResponseError
 
 
 class NativeAccountActionTests(unittest.TestCase):
@@ -55,6 +55,18 @@ class NativeAccountActionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.action._click(self.ctx, 200, 300)
         self.ctx.run_action.assert_not_called()
+
+    def test_background_visits_close_and_report_deadline_even_for_short_wait(self):
+        self.action._verify_native_identity = Mock()
+        self.action._cycle_wait = Mock(return_value=CycleWait(45, 600, 150, False))
+        self.action._sleep_with_keepalive = Mock(side_effect=AssertionError("background visit kept the game running"))
+        params = {"native_rotation": True, "native_background": True, "rotation_nav_retries": 0}
+        with patch("agent.actions.time.time", return_value=100):
+            self.assertTrue(self.action._run_rotation_step(self.ctx, params, 0, close_only=False).success)
+        self.assertEqual(self.action.last_sleep_request["next_run_at"], 145)
+        self.action._run_one_cycle.side_effect = NativeBackgroundResponseError("页面未推进")
+        self.assertFalse(self.action._run_rotation_step(self.ctx, params, 0, close_only=False).success)
+        self.assertEqual(self.action.last_cycle_status, AccountRunExit.UNSAFE_TO_SWITCH)
 
     def test_wrong_uid_same_prefix_never_starts_cycle(self):
         self.action._read_native_uid = Mock(return_value="12345678901")

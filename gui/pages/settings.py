@@ -95,6 +95,20 @@ class SettingsPage(ScrollArea):
         grp_auto.addSettingCard(c_ctrl)
         self._cards.append(c_ctrl)
 
+        self.native_background_card = SettingsRowCard(
+            "本地后台收菜（实验）",
+            "到点即可在办公时轮换。先打开 WeGame，使用窗口或无边框模式，保持启动器和游戏窗口展开。"
+            "游戏启动时可能自行置前。", container,
+        )
+        self.sw_native_background = SwitchButton(self.native_background_card)
+        self.sw_native_background.setAccessibleName("本地后台收菜")
+        self.native_background_card.add_control(self.sw_native_background)
+        self.btn_probe = PushButton(FluentIcon.VIEW, "检测当前游戏", self.native_background_card)
+        self.btn_probe.setToolTip("先将游戏停在特勤处制造总览并切回控制台。检测只按返回键和点击导航标签，结果见运行日志。")
+        self.native_background_card.add_control(self.btn_probe)
+        grp_auto.addSettingCard(self.native_background_card)
+        self._cards.append(self.native_background_card)
+
         self.native_sleep_card = SettingsRowCard(
             "空闲收菜 · 定时唤醒",
             "桌面解锁、键鼠空闲 5 分钟后才收菜，演示或保持亮屏时顺延。每号收完即退，下次到点请求唤醒。",
@@ -284,6 +298,8 @@ class SettingsPage(ScrollArea):
         self.spin_cdp.valueChanged.connect(self._schedule_cdp_save)
         self.sw_draw.checkedChanged.connect(self._on_draw_changed)
         self.sw_native_sleep.checkedChanged.connect(self._on_native_sleep_changed)
+        self.sw_native_background.checkedChanged.connect(self._on_native_background_changed)
+        self.btn_probe.clicked.connect(self.state.start_native_background_probe)
         self.btn_power_settings.clicked.connect(self._open_power_settings)
 
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
@@ -318,6 +334,8 @@ class SettingsPage(ScrollArea):
         self.combo_ctrl.setEnabled(not running)
         self.spin_cdp.setEnabled(not running)
         self.sw_native_sleep.setEnabled(not self.state.rotation_running)
+        self.sw_native_background.setEnabled(not running)
+        self.btn_probe.setEnabled(not running)
         if running and self.state.rotation_running:
             self._flush_pending_account_settings()
         for widget in (self.sw_auto_exit, self.spin_keepalive, self.spin_retry, self.edit_webhook):
@@ -341,11 +359,28 @@ class SettingsPage(ScrollArea):
         self.combo_close_action.blockSignals(False)
 
     def _sync_native_sleep(self, gs: dict) -> None:
+        self.native_background_card.setVisible(self.state.native_accounts)
+        self.sw_native_background.blockSignals(True)
+        self.sw_native_background.setChecked(gs.get("native_background") is True)
+        self.sw_native_background.blockSignals(False)
+        self.sw_native_background.setEnabled(not self.state.is_running)
+        self.btn_probe.setEnabled(not self.state.is_running)
+        self.native_sleep_card.title_lbl.setText("定时唤醒" if self.state.native_background else "空闲收菜 · 定时唤醒")
+        self.native_sleep_card.desc_lbl.setText(
+            "下次完工时请求唤醒。Windows 要求 PIN 时，账号会排队等你解锁。"
+            if self.state.native_background else
+            "桌面解锁、键鼠空闲 5 分钟后才收菜，演示或保持亮屏时顺延。每号收完即退，下次到点请求唤醒。"
+        )
         self.native_sleep_card.setVisible(self.state.native_accounts)
         self.sw_native_sleep.blockSignals(True)
         self.sw_native_sleep.setChecked(gs.get("native_sleep_between_visits") is True)
         self.sw_native_sleep.blockSignals(False)
         self.sw_native_sleep.setEnabled(not self.state.rotation_running)
+
+    def _on_native_background_changed(self, checked: bool) -> None:
+        if not self._loading and self.state.native_accounts and not self.state.is_running:
+            self.state.save_gui_settings({"native_background": checked})
+            self._mark_saved()
 
     def _on_native_sleep_changed(self, checked: bool) -> None:
         if self._loading or not self.state.native_accounts or self.state.rotation_running:
