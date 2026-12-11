@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -240,26 +241,37 @@ class DashboardPage(ScrollArea):
 
         self.account_card = CardWidget(container)
         account_layout = QVBoxLayout(self.account_card)
-        account_layout.setContentsMargins(16, 8, 16, 8)
-        account_layout.setSpacing(6)
+        account_layout.setContentsMargins(18, 12, 18, 12)
+        account_layout.setSpacing(8)
+        account_header = QHBoxLayout()
+        account_header.setSpacing(8)
+        account_icon = IconWidget(FluentIcon.PEOPLE, self.account_card)
+        account_icon.setFixedSize(18, 18)
+        account_header.addWidget(account_icon)
+        account_header.addWidget(StrongBodyLabel("QQ 账号", self.account_card))
+        account_header.addSpacing(8)
+        self.btn_rotate = PushButton(FluentIcon.SYNC, "轮换收菜", self.account_card)
+        self.btn_rotate.setToolTip("从账号 1 开始，每个启用的账号收菜并制造一次")
+        self.btn_rotate_loop = PrimaryPushButton(FluentIcon.PLAY, "循环轮换收菜", self.account_card)
+        self.btn_rotate_loop.setToolTip("先轮换所有启用账号一次，之后按各账号的完工时间自动收菜")
+        account_header.addWidget(self.btn_rotate)
+        account_header.addWidget(self.btn_rotate_loop)
+        account_header.addStretch(1)
+        account_layout.addLayout(account_header)
+
         account_row = QHBoxLayout()
-        account_row.addWidget(StrongBodyLabel("QQ 账号", self.account_card))
-        account_row.addSpacing(8)
+        account_row.setSpacing(8)
         account_row.addWidget(CaptionLabel("启用数量", self.account_card))
         self.spin_account_count = SpinBox(self.account_card)
         self.spin_account_count.setRange(1, MAX_ACCOUNT_SLOTS)
-        self.spin_account_count.setFixedWidth(84)
+        self.spin_account_count.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         account_row.addWidget(self.spin_account_count)
         account_row.addWidget(CaptionLabel("当前账号", self.account_card))
         self.combo_account = ComboBox(self.account_card)
         self.combo_account.setMinimumWidth(100)
         account_row.addWidget(self.combo_account)
-        self.btn_rotate = PushButton(FluentIcon.SYNC, "轮换收菜", self.account_card)
-        self.btn_rotate.setToolTip("从账号 1 开始，每个启用的账号收菜并制造一次")
-        account_row.addWidget(self.btn_rotate)
-        self.btn_rotate_loop = PushButton(FluentIcon.PLAY, "循环轮换收菜", self.account_card)
-        self.btn_rotate_loop.setToolTip("先轮换所有启用账号一次，之后按各账号的完工时间自动收菜")
-        account_row.addWidget(self.btn_rotate_loop)
+        self.btn_native_profile = PushButton(FluentIcon.LINK, "绑定当前本地账号", self.account_card)
+        account_row.addWidget(self.btn_native_profile)
         account_row.addStretch(1)
         account_layout.addLayout(account_row)
         self.account_hint = CaptionLabel(
@@ -268,8 +280,6 @@ class DashboardPage(ScrollArea):
         )
         self.account_hint.setWordWrap(True)
         account_layout.addWidget(self.account_hint)
-        self.btn_native_profile = PushButton("绑定当前本地账号", self.account_card)
-        account_layout.addWidget(self.btn_native_profile, 0, Qt.AlignmentFlag.AlignLeft)
         self.rotation_result = CaptionLabel(self.state.rotation_summary, self.account_card)
         self.rotation_result.setWordWrap(True)
         self.rotation_result.setVisible(bool(self.state.rotation_summary))
@@ -610,7 +620,9 @@ class DashboardPage(ScrollArea):
     def _edit_native_profile(self) -> None:
         from gui.native_profiles import NativeProfileDialog
 
-        NativeProfileDialog(self.state.account_slot, self).exec()
+        slot = self.state.account_slot
+        if NativeProfileDialog(slot, self).exec() == QDialog.DialogCode.Accepted:
+            self.state.toast_requested.emit("success", "绑定已保存", f"已保存账号 {slot} 的本地绑定")
 
     def _on_task_state_changed(self, running: bool, label: str) -> None:
         self.progress_bar.setVisible(running)
