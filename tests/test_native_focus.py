@@ -144,3 +144,76 @@ class LaunchFocusTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "其他窗口"):
             self.focus.check_target(30)
         self.restore.assert_not_called()
+
+    def test_verify_three_visits_can_start_from_library_after_each_game_exit(self):
+        self.current = 20  # WeGame is already visible and in front.
+        for _ in range(3):
+            focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+            focus.check_target(20, launcher=True)
+            focus.before_transition(20)
+            self.current = 40  # Same installation, separate verified QQ-login window.
+            focus.check_target(40, launcher=True)
+            focus.before_transition(40)
+            self.current = 20
+            focus.check_target(20, launcher=True)
+            focus.before_transition(20)
+            self.current = 30
+            focus.check_target(30)
+            focus.before_verified_exit(30)
+            self.current = 20  # The game releases its focus back to the library.
+            focus.after_exit()
+        self.restore.assert_not_called()
+
+    def test_verify_input_or_unrelated_foreground_cannot_create_initial_permission(self):
+        self.current = 20
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        self.input_tick.return_value += 1
+        with self.assertRaisesRegex(RuntimeError, "用户输入"):
+            focus.check_target(20, launcher=True)
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        self.current = 40
+        with self.assertRaisesRegex(RuntimeError, "切到前台"):
+            focus.check_target(40, launcher=True)
+        self.current = 20
+        focus.check_target(20, launcher=True)
+        focus.before_transition(20)
+        self.current = 40
+        self.input_tick.return_value += 1
+        with self.assertRaisesRegex(RuntimeError, "用户输入"):
+            focus.check_target(40, launcher=True)
+        self.restore.assert_not_called()
+
+    def test_verify_owned_popup_can_receive_messages_with_its_verified_owner_foreground(self):
+        self.current = 20
+        self.owners[40] = (4, 2)
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        focus.check_target(20, launcher=True)
+        focus.before_transition(20)
+        with patch.object(native_focus.win32gui, "GetAncestor", return_value=20):
+            focus.check_target(40, launcher=True)
+        with patch.object(native_focus.win32gui, "GetAncestor", return_value=40):
+            with self.assertRaisesRegex(RuntimeError, "其他窗口"):
+                focus.check_target(40, launcher=True)
+        self.restore.assert_not_called()
+
+    def test_verified_exit_after_foreground_game_returns_to_previous_office_only(self):
+        self.restore.side_effect = lambda hwnd: setattr(self, "current", hwnd)
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        focus.check_target(20, launcher=True)  # Binding started from office 10.
+        focus.before_transition(20)
+        self.current = 30
+        focus.before_verified_exit(30)
+        self.current = 40  # User switched to an unrelated app while closing.
+        focus.after_exit()
+        self.restore.assert_not_called()
+        self.current = 30
+        focus.before_verified_exit(30)
+        self.current = 20
+        focus.after_exit()
+        self.restore.assert_called_once_with(10)
+        self.input_tick.return_value += 1
+        self.current = 30
+        focus.before_verified_exit(30)
+        self.current = 20
+        focus.after_exit()
+        self.restore.assert_called_once_with(10)

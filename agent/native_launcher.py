@@ -152,11 +152,14 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 def save_native_profile(slot: int, uid: str, launcher: str | Path, steps: Sequence[LauncherStep],
-                        root: Path = PROJECT_ROOT, *, wegame_direct: bool = False) -> NativeProfile:
+                        root: Path = PROJECT_ROOT, *, wegame_direct: bool = False,
+                        new_only: bool = False) -> NativeProfile:
     profile = _validate_profile(uid.strip(), launcher, steps, wegame_direct=wegame_direct)
     folder = native_profile_dir(slot, root)
     folder.mkdir(parents=True, exist_ok=True)
     with _profile_lock(folder):
+        if new_only and (folder / "profile.json").exists():
+            raise FileExistsError(f"账号 {slot} 已有本地绑定")
         rows = []
         used = set()
         for step in profile.steps:
@@ -405,6 +408,17 @@ def _same_control(template: Image.Image, actual: Image.Image) -> bool:
                 and (error[details] > 35).mean() <= 0.09)
 
 
+def _step_matches(step: LauncherStep, actual: Image.Image) -> bool:
+    if _same_control(step.image, actual):
+        return True
+    if (not step.login_entry or step.account_row or step.exe.name.lower() != "wegame.exe"
+            or step.window_class != "TWINCONTROL" or step.image.size != PATCH_SIZE):
+        return False
+    from agent.wegame_binding_controls import same_login_arrow
+
+    return same_login_arrow(step, actual)
+
+
 def _row_offsets(template: Image.Image, column: Image.Image) -> list[int]:
     """Find candidate row tops from text edges, independent of a uniform hover highlight."""
     ref = np.diff(np.asarray(template.convert("L"), dtype=np.float32), axis=1)
@@ -441,7 +455,7 @@ def _hover_matches(hwnd: int, point: tuple[int, int], size: tuple[int, int], ste
     if win32gui.GetCursorPos() != target:
         win32api.SetCursorPos(target)
         time.sleep(0.15)
-    return _same_control(step.image, _grab_rect(x, y, *size))
+    return _step_matches(step, _grab_rect(x, y, *size))
 
 
 def _click_if_matches(step: LauncherStep, game_window: Callable[[], int | None],

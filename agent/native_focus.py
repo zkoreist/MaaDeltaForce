@@ -6,6 +6,7 @@ from threading import RLock
 
 import pywintypes
 import win32api
+import win32con
 import win32gui
 import win32process
 
@@ -26,13 +27,18 @@ def _window_identity(hwnd: int):
 class LaunchFocus:
     """Grant one focus handoff per real launch/click, never on an arbitrary foreground change."""
 
-    def __init__(self):
+    def __init__(self, *, allow_idle_launcher=False):
         self._previous = None
         self._last_input = None
         self._pending = False
         self._idle_target = None
         self._launcher_windows = set()
         self._lock = RLock()
+        # A binding replay may start immediately after quitting to WeGame. Only
+        # its original foreground window can establish a no-office handoff.
+        self._initial_foreground = _window_identity(win32gui.GetForegroundWindow()) if allow_idle_launcher else None
+        self._initial_input = win32api.GetLastInputInfo() if self._initial_foreground else None
+        self._started_in_launcher = False
 
     def before_transition(self, source_hwnd: int | None = None) -> None:
         """Call immediately before starting the configured program or clicking its matched control."""
@@ -60,6 +66,20 @@ class LaunchFocus:
     def _check_input(self):
         if self._last_input is None or win32api.GetLastInputInfo() != self._last_input:
             raise RuntimeError("启动器或游戏切到前台时检测到用户输入，已暂停本轮")
+
+    def _adopt_initial_launcher(self, current):
+        self._last_input = self._initial_input
+        self._check_input()
+        idle = idle_seconds()
+        if idle is None:
+            raise RuntimeError("无法确认桌面输入状态，已暂停本轮")
+        if idle < 2:
+            time.sleep(2 - idle)
+        self._check_input()
+        if not desktop_ready() or _window_identity(win32gui.GetForegroundWindow()) != current:
+            raise RuntimeError("等待已打开的启动器空闲时桌面发生变化，已暂停本轮")
+        self._idle_target = current
+        self._started_in_launcher = True
 
     def _foreground_after_restore(self):
         # Windows may briefly report a null HWND while transferring activation
@@ -93,14 +113,29 @@ class LaunchFocus:
             if current[2] != target[2]:
                 return
             if current != target:
+                # Some verified QQ selector popups accept messages while their
+                # owner retains keyboard focus. Never click the owner through
+                # an active popup, or an unrelated window in the same process.
+                if (launcher and self._initial_foreground and current == self._idle_target
+                        and current in self._launcher_windows
+                        and win32gui.GetAncestor(hwnd, win32con.GA_ROOTOWNER) == current[0]):
+                    return
                 raise RuntimeError("目标进程的其他窗口已切到前台，已暂停本轮")
             if current == self._idle_target:
                 return
             if not self._pending:
+                if launcher and current == self._initial_foreground and self._last_input is None:
+                    self._adopt_initial_launcher(current)
+                    return
                 raise RuntimeError("操作期间目标窗口切到前台，已暂停本轮")
             self._check_input()
             self._pending = False
             previous = self._previous
+            if self._started_in_launcher and previous is None:
+                # No office window preceded this visit. A verified successor
+                # can keep the focus Windows gave it after our matched click.
+                self._idle_target = current
+                return
             if (not previous or previous[2] == target[2] or _window_identity(previous[0]) != previous
                     or not win32gui.IsWindowVisible(previous[0]) or win32gui.IsIconic(previous[0])):
                 raise RuntimeError("启动前的办公窗口不可用，已暂停本轮")
@@ -140,6 +175,21 @@ class LaunchFocus:
     def finish_startup(self) -> None:
         with self._lock:
             self._pending = False
+
+    def before_verified_exit(self, hwnd: int) -> None:
+        """Begin a UID-verified close, keeping the last actual office as the return target."""
+        with self._lock:
+            target = _window_identity(hwnd)
+            current = _window_identity(win32gui.GetForegroundWindow())
+            if not target or not current or not desktop_ready():
+                raise RuntimeError("退出游戏前无法确认前台窗口或桌面状态")
+            if current != target and current not in self._launcher_windows:
+                self.before_transition(hwnd)
+                return
+            # Physical input (including a foreground entry click) makes an
+            # earlier office snapshot uncertain. Only restore an untouched one.
+            self._idle_target = None
+            self._pending = self._previous is not None and self._last_input == win32api.GetLastInputInfo()
 
     def after_exit(self) -> None:
         """The client can return focus to the library when its process ends."""

@@ -183,12 +183,13 @@ def display_in_use() -> bool:
             or bool(flags.value & _ES_DISPLAY_REQUIRED) or _shell_busy())
 
 
-def can_borrow_foreground() -> bool:
+def can_borrow_foreground(min_idle_seconds: float | None = None) -> bool:
     """The already-running game can itself hold a display power request."""
     if not desktop_ready():
         return False
     idle = idle_seconds()
-    return idle is not None and idle >= DESKTOP_IDLE_SECONDS and not _shell_busy()
+    threshold = DESKTOP_IDLE_SECONDS if min_idle_seconds is None else min_idle_seconds
+    return idle is not None and idle >= threshold and not _shell_busy()
 
 
 def visit_can_start() -> bool:

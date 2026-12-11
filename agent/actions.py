@@ -59,6 +59,33 @@ _NATIVE_UID_LINE = re.compile(
 )
 
 
+def read_native_watermark(image: np.ndarray, recognize: Callable) -> str | None:
+    # 原始水印大小随游戏设置不同，先在原尺寸识别，再放大后重试。
+    height, width = image.shape[:2]
+    band = Image.fromarray(image[:max(1, height // 16), :max(1, width // 2)])
+    for crop in (band, band.resize((band.width * 2, band.height * 2), Image.Resampling.BICUBIC)):
+        result = recognize(np.asarray(crop))
+        if not result or not result.hit:
+            continue
+        matches = [(item, _NATIVE_UID_LINE.fullmatch(item.text.strip())) for item in result.filtered_results]
+        candidates = [(item, match[1]) for item, match in matches if match]
+        if len(candidates) > 1:
+            return None
+        if candidates:
+            item, uid = candidates[0]
+            x, y, w, h = item.box
+            # 截断或拆行的数字不能用来核验完整 UID。
+            if x + w >= crop.width - 1:
+                return None
+            for other in result.all_results:
+                ox, oy, _, oh = other.box
+                if x + w - 2 <= ox <= x + w + h and oy < y + h and y < oy + oh:
+                    if re.match(r"\s*[_0-9]", other.text):
+                        return None
+            return uid
+    return None
+
+
 class NativeIdentityError(RuntimeError):
     """本地客户端未能确认预期游戏身份。"""
 
@@ -1226,30 +1253,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         return bool(reco and reco.hit)
 
     def _read_native_uid(self, context: Context, image: np.ndarray) -> str | None:
-        # 原始水印大小随游戏设置不同，先在原尺寸识别，再放大后重试。
-        height, width = image.shape[:2]
-        band = Image.fromarray(image[:max(1, height // 16), :max(1, width // 2)])
-        for crop in (band, band.resize((band.width * 2, band.height * 2), Image.Resampling.BICUBIC)):
-            result = context.run_recognition("NativeAccountWatermark", np.asarray(crop))
-            if not result or not result.hit:
-                continue
-            matches = [(item, _NATIVE_UID_LINE.fullmatch(item.text.strip())) for item in result.filtered_results]
-            candidates = [(item, match[1]) for item, match in matches if match]
-            if len(candidates) > 1:
-                return None
-            if candidates:
-                item, uid = candidates[0]
-                x, y, w, h = item.box
-                # 截断或拆行的数字不能用来核验完整 UID。
-                if x + w >= crop.width - 1:
-                    return None
-                for other in result.all_results:
-                    ox, oy, _, oh = other.box
-                    if x + w - 2 <= ox <= x + w + h and oy < y + h and y < oy + oh:
-                        if re.match(r"\s*[_0-9]", other.text):
-                            return None
-                return uid
-        return None
+        return read_native_watermark(image, lambda crop: context.run_recognition("NativeAccountWatermark", crop))
 
     def _verify_native_identity(self, context: Context) -> None:
         if not isinstance(self.native_uid, str) or not re.fullmatch(r"[0-9]+", self.native_uid):

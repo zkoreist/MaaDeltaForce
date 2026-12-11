@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,7 @@ import win32con
 
 from agent import native_launcher as launcher
 from agent import native_launcher_replay as background
+from agent import wegame_start_probe as probe
 
 
 class BackgroundLauncherTests(unittest.TestCase):
@@ -103,6 +106,40 @@ class BackgroundLauncherTests(unittest.TestCase):
         ready.assert_called_with(login.exe, login, library)
         self.assertEqual(sum(c.args[1] == win32con.WM_LBUTTONDOWN for c in self.post.call_args_list), 1)
 
+    def test_owned_picker_closes_on_already_selected_account(self):
+        exe = Path("wegame.exe").resolve()
+        account = replace(self.step, exe=exe, window_class="AccountPicker", account_row=True,
+                          image=self.crop(self.point, launcher.ACCOUNT_ROW_SIZE))
+        login = replace(self.step, exe=exe, window_class="TWINCONTROL")
+        for owner, valid, reopen, accepted in ((11, True, False, True), (11, False, False, False),
+                                               (19, True, False, False), (11, True, True, False)):
+            with self.subTest(owner=owner, valid=valid, reopen=reopen):
+                replay = background.BackgroundLauncherReplay()
+                visible = True
+                self.windows.side_effect = lambda step: ([10] if visible else []) if step is account else [11]
+                box = 15, 10, 33, 30
+                proof = box, hashlib.sha256(self.frame.crop(box).tobytes()).hexdigest()
+                def confirm(*args):
+                    nonlocal visible
+                    self.assertEqual(args[0:2], (exe, 11))
+                    self.assertEqual(args[4], login.point)
+                    if reopen:
+                        visible = True
+                    return proof if valid else None
+                with (patch("win32gui.GetAncestor", return_value=owner),
+                      patch("win32gui.GetWindowText", return_value="WeGame"),
+                      patch("win32gui.IsWindowEnabled", return_value=True),
+                      patch.object(background, "read_login_proof", side_effect=confirm) as read):
+                    self.assertTrue(replay.click(account, login, lambda: None))
+                    self.post.reset_mock()
+                    self.assertFalse(replay.click(login, None, lambda: None))
+                    self.post.assert_not_called()
+                    visible = False
+                    self.assertEqual(replay.click(login, None, lambda: None), accepted)
+                    self.assertEqual(read.call_count, int(owner == 11))
+                    self.assertEqual(sum(c.args[1] == win32con.WM_LBUTTONDOWN for c in self.post.call_args_list),
+                                     int(accepted))
+
     def test_login_dialog_reappearing_before_click_keeps_library_untouched(self):
         _, library = self.replay_wegame_login()
         with patch.object(launcher, "_wegame_library_window", side_effect=[22, None]):
@@ -115,6 +152,82 @@ class BackgroundLauncherTests(unittest.TestCase):
             self.assertFalse(self.replay.click(library, None, lambda: None))
             ready.assert_not_called()
         self.post.assert_not_called()
+
+    def prepare_selected_game(self):
+        login, library = self.replay_wegame_login()
+        self.library_ready = self.enterContext(patch.object(launcher, "_wegame_library_window", return_value=22))
+        self.draw_button((60, 165), "Delta tile")
+        self.draw_button((245, 185), "Start game")
+        self.draw_button((190, 90), "Delta Force")
+        self.heading = (150, 75, 237, 106)
+        self.proof = self.heading, hashlib.sha256(self.frame.crop(self.heading).tobytes()).hexdigest()
+        tile = replace(library, point=(60, 165), image=self.crop((60, 165), launcher.PATCH_SIZE))
+        start = replace(library, point=(245, 185), image=self.crop((245, 185), launcher.PATCH_SIZE))
+        self.assertTrue(self.replay.click(tile, start, lambda: None))
+        self.post.reset_mock()
+        return login, tile, start
+
+    def test_reselecting_open_game_uses_verified_tile_heading_and_start_once(self):
+        login, tile, start = self.prepare_selected_game()
+        with patch.object(background, "read_start_proof", return_value=self.proof) as read:
+            self.assertTrue(self.replay.click(start, None, lambda: None))
+            self.assertFalse(self.replay.click(start, None, lambda: None))
+        read.assert_called_once_with(login.exe, 22, tile.point, start.point)
+        self.assertEqual(sum(c.args[1] == win32con.WM_LBUTTONDOWN for c in self.post.call_args_list), 1)
+        self.assertEqual(sum(c.args[1] == win32con.WM_LBUTTONUP for c in self.post.call_args_list), 1)
+
+    def test_unchanged_library_never_advances_unproven_or_intermediate_control(self):
+        _, tile, start = self.prepare_selected_game()
+        with patch.object(background, "read_start_proof", return_value=None) as read:
+            self.assertFalse(self.replay.click(start, tile, lambda: None))
+            self.assertFalse(self.replay.click(replace(start), None, lambda: None))
+            read.assert_not_called()
+            self.assertFalse(self.replay.click(start, None, lambda: None))
+            read.assert_called_once()
+        self.assertTrue(all(c.args[1] == win32con.WM_MOUSEMOVE for c in self.post.call_args_list))
+
+    def test_game_heading_changed_between_ocr_and_click_rejects_start(self):
+        _, _, start = self.prepare_selected_game()
+        def change_game(*_):
+            ImageDraw.Draw(self.frame).rectangle(self.heading, fill="red")
+            return self.proof
+        with patch.object(background, "read_start_proof", side_effect=change_game):
+            self.assertFalse(self.replay.click(start, None, lambda: None))
+        self.assertTrue(all(c.args[1] == win32con.WM_MOUSEMOVE for c in self.post.call_args_list))
+
+    def test_qq_dialog_returning_or_game_starting_during_ocr_vetoes_click(self):
+        _, _, start = self.prepare_selected_game()
+        self.library_ready.side_effect = [22, 22, None]
+        with patch.object(background, "read_start_proof", return_value=self.proof):
+            self.assertFalse(self.replay.click(start, None, lambda: None))
+            self.library_ready.side_effect = None
+            with self.assertRaisesRegex(RuntimeError, "已出现游戏窗口"):
+                self.replay.click(start, None, lambda: 58)
+        self.assertTrue(all(c.args[1] == win32con.WM_MOUSEMOVE for c in self.post.call_args_list))
+
+    def test_probe_requires_unique_left_tile_detail_and_calibrated_start_in_both_frames(self):
+        from agent import wegame_binding_controls as controls
+        tile = controls.Word("三角洲行动", 30, 42, 44, 12, .99)
+        title = controls.Word("三角洲行动", 170, 65, 56, 22, .99)
+        start = controls.Word("启动游戏", 200, 170, 44, 12, .99)
+        def page(*words):
+            return controls.Page(22, (2, 22), self.frame.copy(), list(words))
+        good = page(tile, title, start)
+        def probe_with(frames, click=start.point):
+            with (patch.object(probe, "private_ocr_resource", return_value=nullcontext(None)),
+                  patch.object(controls, "resolve_wegame_launcher"), patch.object(controls, "physical_pixels", nullcontext),
+                  patch.object(controls.BindingControls, "_check"), patch.object(controls.BindingControls, "_screens", return_value=(None, 22)),
+                  patch.object(launcher, "_library_ready", return_value=True),
+                  patch.object(controls.BindingControls, "_page", side_effect=frames)):
+                return probe._read_proof(Path("wegame.exe"), 22, tile.point, click)
+        self.assertTrue(probe.heading_matches(self.frame, probe_with([good, good])))
+        for other in (page(tile, start), page(title, start), page(tile, replace(title, text="其他游戏"), start),
+                      page(replace(tile, x=tile.x+8), title, start), replace(good, owner=(2, 99))):
+            with self.subTest(other=other.words):
+                self.assertIsNone(probe_with([good, other]))
+        self.assertIsNone(probe_with([good, good], (start.point[0]+8, start.point[1])))
+        with self.assertRaisesRegex(RuntimeError, "多个同名控件"):
+            probe_with([good, page(tile, title, start, start)])
 
     def test_recorded_intermediate_wegame_dialog_uses_visual_change(self):
         _, step = self.replay_wegame_login()

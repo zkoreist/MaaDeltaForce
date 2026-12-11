@@ -187,12 +187,16 @@ class NativeClient:
 
     def fit_background_window(self) -> None:
         """Fit only this visit's launched client, without moving/resuming/activating it."""
-        from agent.native_launcher import _ensure_input_allowed
-
         if self._launch_focus is None:
             raise RuntimeError("只有本轮启动的后台游戏窗口可以调整尺寸")
+        self.fit_visit_window(self.require_background)
+
+    def fit_visit_window(self, guard) -> None:
+        """Fit a window obtained from the caller's launch while its visit guard still holds."""
+        from agent.native_launcher import _ensure_input_allowed
+
         self.check_window()
-        self.require_background()
+        guard()
         _ensure_input_allowed(self.hwnd)
         with physical_pixels():
             width, height = win32gui.GetClientRect(self.hwnd)[2:]
@@ -210,7 +214,7 @@ class NativeClient:
                 raise RuntimeError("无法确认游戏窗口边框尺寸，已停止调整")
             flags = (win32con.SWP_NOMOVE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
                      | win32con.SWP_NOOWNERZORDER | win32con.SWP_ASYNCWINDOWPOS)
-            self.require_background()
+            guard()
             self._resize_requested = True
             try:
                 # The game has its own input queue. Queue the resize on its
@@ -221,7 +225,7 @@ class NativeClient:
             deadline = time.monotonic() + 4
             stable_since = None
             while time.monotonic() < deadline:
-                self.require_background()
+                guard()
                 if (win32gui.GetClientRect(self.hwnd)[2:] == target
                         and win32gui.GetWindowRect(self.hwnd)[:2] == (left, top)):
                     if stable_since is None:
@@ -263,12 +267,21 @@ class NativeClient:
         if not nodes or nodes[-1].name != "NativeWaitForGame":
             raise RuntimeError("未完成退出前的游戏会话检查，已保留游戏窗口并暂停轮换")
 
-    def finish(self, tasker, *, shared_desktop: bool = False, background: bool = False) -> None:
+    def finish(self, tasker, *, shared_desktop: bool = False, background: bool = False, cancelled=None) -> None:
         guard = None
         if background:
             guard = self.require_background
         elif shared_desktop:
             guard = self.require_foreground
+        if cancelled is not None:
+            window_guard = guard
+
+            def guard():
+                if cancelled():
+                    raise RuntimeError("已取消游戏退出操作")
+                if window_guard:
+                    window_guard()
+
         wait_for_exit = self._wait_background_exit if background else self.exited
         if not self.exited(0):
             self.check_window()

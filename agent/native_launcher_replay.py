@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from typing import NamedTuple
 
 import numpy as np
 import win32api
@@ -15,6 +16,23 @@ from agent import native_launcher as launcher
 from agent.native_background import capture_background_client
 from agent.native_focus import LaunchFocus
 from agent.native_power import desktop_ready
+from agent.wegame_start_probe import heading_matches, read_login_proof, read_start_proof
+
+
+class _LibraryLaunch(NamedTuple):
+    login: launcher.LauncherStep
+    start: launcher.LauncherStep
+    owner: tuple[int, int]
+    tile_point: tuple[int, int]
+
+
+class _PopupSelection(NamedTuple):
+    row: launcher.LauncherStep
+    login: launcher.LauncherStep
+    root: int
+    owner: tuple[int, int]
+    strip: Image.Image
+    point: tuple[int, int]
 
 
 def _target_at(hwnd: int, point: tuple[int, int]) -> tuple[int, int]:
@@ -70,6 +88,10 @@ class BackgroundLauncherReplay:
         self.last_box = (0, 0, 0, 0)
         self.account_selected = False
         self.library_login: launcher.LauncherStep | None = None
+        self.selected_login: launcher.LauncherStep | None = None
+        self.library_launch: _LibraryLaunch | None = None
+        self.sent_library_start = False
+        self.popup_selection: _PopupSelection | None = None
 
     def _advanced(self, hwnd: int, frame: Image.Image, box: tuple[int, int, int, int]) -> bool:
         if self.before is None or hwnd not in self.before:
@@ -81,6 +103,8 @@ class BackgroundLauncherReplay:
 
     def click(self, step: launcher.LauncherStep, next_step: launcher.LauncherStep | None,
               game_window: Callable[[], int | None]) -> bool:
+        if self.sent_library_start:
+            return False
         windows = launcher._matching_windows(step)
         if not windows:
             return False
@@ -94,6 +118,19 @@ class BackgroundLauncherReplay:
         login = self.library_login
         if login is not None and win32gui.GetWindowText(hwnd) != "WeGame":
             login = None
+        pending = self.library_launch
+        if (next_step is not None or pending is None or pending.start is not step or self.last_hwnd != hwnd):
+            pending = None
+
+        def same_library():
+            return (pending is not None and win32process.GetWindowThreadProcessId(hwnd) == pending.owner
+                    and launcher._wegame_library_window(pending.login.exe, pending.login, step) == hwnd)
+
+        selection = self.popup_selection
+        def popup_closed():
+            return (selection is not None and selection.login is step and selection.root == hwnd
+                    and win32process.GetWindowThreadProcessId(hwnd) == selection.owner
+                    and not launcher._matching_windows(selection.row) and win32gui.IsWindowEnabled(hwnd))
 
         def advanced(frame, box):
             if login is not None:
@@ -125,9 +162,15 @@ class BackgroundLauncherReplay:
             _, top = launcher._patch_origin((x, y), frame.size, size)
             box = left, top, left + size[0], top + size[1]
             patch = frame.crop(box).resize(step.image.size, Image.Resampling.BILINEAR)
-            if launcher._same_control(step.image, patch) or launcher._row_offsets(step.image, patch):
+            if launcher._step_matches(step, patch) or launcher._row_offsets(step.image, patch):
                 candidates.append((y, box))
-        if not any(advanced(frame, box) for _, box in candidates):
+        if not candidates:
+            return False
+        # Re-selecting the tile of an already open game leaves both patches
+        # unchanged. Only the immediate final start after this login may use
+        # independently recognised library controls in place of a transition.
+        needs_proof = not any(advanced(frame, box) for _, box in candidates)
+        if needs_proof and not (same_library() or popup_closed()):
             return False
         matches = []
         for y, box in candidates:
@@ -137,7 +180,7 @@ class BackgroundLauncherReplay:
             target, pos = _target_at(hwnd, (x, y))
             win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, pos)
             time.sleep(0.15)
-            if launcher._same_control(step.image, capture_background_client(hwnd).crop(box)):
+            if launcher._step_matches(step, capture_background_client(hwnd).crop(box)):
                 matches.append(((x, y), box))
             if len(matches) > 1:
                 raise RuntimeError("后台启动器中有多个匹配的账号行")
@@ -148,13 +191,24 @@ class BackgroundLauncherReplay:
         target, pos = _target_at(hwnd, point)
         win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, pos)
         time.sleep(0.15)
+        proof = None
+        if needs_proof:
+            if same_library():
+                proof = read_start_proof(pending.login.exe, hwnd, pending.tile_point, point)
+            elif popup_closed():
+                proof = read_login_proof(step.exe, hwnd, selection.strip, selection.point, point)
+            else:
+                return False
         frame = capture_background_client(hwnd)
-        if (frame.size != (w, h) or not launcher._same_control(step.image, frame.crop(box))
-                or not advanced(frame, box)):
+        if frame.size != (w, h) or not launcher._step_matches(step, frame.crop(box)):
+            return False
+        confirmed = heading_matches(frame, proof) if needs_proof else advanced(frame, box)
+        if not confirmed:
             return False
         # Capture the next step's window before the click. A stale screen with
         # both buttons already visible is insufficient evidence to advance.
         before = {hwnd: frame}
+        popup_selection = None
         if next_step is not None:
             others = launcher._matching_windows(next_step)
             if len(others) > 1:
@@ -162,8 +216,18 @@ class BackgroundLauncherReplay:
             for other in others:
                 if other != hwnd:
                     before[other] = capture_background_client(other)
+                    if (step.account_row and not next_step.account_row and next_step.window_class == "TWINCONTROL"
+                            and step.exe == next_step.exe and step.exe.name.lower() == "wegame.exe"
+                            and win32gui.GetAncestor(hwnd, win32con.GA_ROOTOWNER) == other
+                            and win32gui.GetWindowText(other) == "WeGame"):
+                        top = max(0, point[1]-size[1])
+                        strip = frame.crop((0, top, frame.width, min(frame.height, point[1]+size[1]+1)))
+                        popup_selection = _PopupSelection(step, next_step, other,
+                            win32process.GetWindowThreadProcessId(other), strip, (point[0], point[1]-top))
         _guard(hwnd, step, self.focus)
-        if _target_at(hwnd, point) != (target, pos):
+        if _target_at(hwnd, point) != (target, pos) or (needs_proof and not (same_library() or popup_closed())):
+            return False
+        if popup_selection and win32gui.GetAncestor(hwnd, win32con.GA_ROOTOWNER) != popup_selection.root:
             return False
         if self.focus:
             self.focus.before_transition(hwnd)
@@ -172,10 +236,24 @@ class BackgroundLauncherReplay:
         win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
         win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, pos)
         self.before, self.last_hwnd, self.last_box = before, hwnd, box
+        self.popup_selection = popup_selection
         self.account_selected |= step.account_row
         self.library_login = None
+        self.library_launch = None
+        self.sent_library_start = pending is not None
+        if (login is not None and login is self.selected_login and next_step is not None and not step.account_row
+                and not next_step.account_row and not next_step.login_entry
+                and (step.exe, step.window_class) == (next_step.exe, next_step.window_class)
+                and point[0] < w * .30 and next_step.point[0] >= next_step.client_size[0] * .30):
+            self.library_launch = _LibraryLaunch(login, next_step, win32process.GetWindowThreadProcessId(hwnd), point)
         if (self.account_selected and not step.account_row and step.exe.name.lower() == "wegame.exe"
                 and (step.direct_after or step.window_class == "TWINCONTROL") and next_step is not None
                 and launcher._wegame_webhelper(next_step.exe) and launcher._launcher_window(next_step.exe, step.exe)):
             self.library_login = step
+        if step.account_row and next_step and next_step.exe.name.lower() == "wegame.exe" and (
+                step.exe == next_step.exe or
+                (launcher._wegame_webhelper(step.exe) and launcher._launcher_window(step.exe, next_step.exe))):
+            self.selected_login = next_step
+        elif self.library_login is not self.selected_login:
+            self.selected_login = None
         return True

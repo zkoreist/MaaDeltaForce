@@ -250,7 +250,7 @@ class RotationLoopTests(unittest.TestCase):
         self.state.select_qq_account(3)
         self.state.start_native_launch_probe()
         self.start.assert_not_called()
-        self.assertIn("账号 3 · 请先点「绑定当前本地账号」", self.state.rotation_summary)
+        self.assertIn("账号 3 · WeGame 请点「自动绑定已登录的 QQ」", self.state.rotation_summary)
         from agent.native_launcher import native_profile_dir
 
         profile_dir = native_profile_dir(3, self.root)
@@ -275,6 +275,55 @@ class RotationLoopTests(unittest.TestCase):
         self.state.start_native_launch_probe()
         self.finish(AccountRunExit.FAILED, ready_in=None)
         self.assertNotIn("管理员权限", self.state.rotation_summary)
+
+    def test_wegame_auto_bind_reports_progress_and_uses_enabled_count(self):
+        self.state.start_wegame_auto_bind()
+        self.start.assert_not_called()
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.set_qq_account_count(3)
+        self.state.select_qq_account(2)
+        self.state.start_wegame_auto_bind()
+        self.state.start_wegame_auto_bind()
+        self.start.assert_called_once()
+        self.assertEqual(self.start.call_args.args[1][3:], ["-m", "agent.wegame_auto_bind", "--count", "3"])
+        self.assertTrue(self.state.foreground_entry_running)
+        self.assertFalse(self.state.rotation_running)
+        self.state._handle_runner_log("[自动绑定] 正在绑定账号 2/3")
+        self.assertEqual(self.state.rotation_summary, "正在绑定账号 2/3")
+        self.output.return_value = "[自动绑定] 已完成 3 个账号的绑定。\n".encode()
+        self.finish(ready_in=None)
+        self.assertEqual(self.state.rotation_summary, "已完成 3 个账号的绑定。")
+        self.assertFalse(self.state.is_running)
+
+    def test_wegame_auto_bind_shows_failure_reason_and_handles_stop(self):
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.set_qq_account_count(1)
+        self.state.start_wegame_auto_bind()
+        self.assertEqual(self.start.call_args.args[1][-2:], ["--count", "1"])
+        self.output.return_value = "[自动绑定] 失败：可见快捷登录账号数量与启用数量不一致。\n".encode()
+        self.finish(AccountRunExit.FAILED, ready_in=None)
+        self.assertIn("数量与启用数量不一致", self.state.rotation_summary)
+        self.output.return_value = b""
+        self.state.set_qq_account_count(5)
+        self.state.start_wegame_auto_bind()
+        self.assertEqual(self.start.call_args.args[1][-2:], ["--count", "5"])
+        with patch.object(QProcess, "write") as cancel, patch.object(QProcess, "closeWriteChannel"):
+            self.state.stop_maa_task()
+            cancel.assert_called_once_with(gui.STOP_COMMAND)
+        self.finish(ready_in=None)
+        self.assertEqual(self.state.rotation_summary, "已停止自动绑定")
+
+    def test_stop_after_binding_saved_shows_the_committed_success(self):
+        self.state.save_gui_settings({"controller": "native"})
+        self.state.set_qq_account_count(3)
+        self.state.start_wegame_auto_bind()
+        with patch.object(QProcess, "write"), patch.object(QProcess, "closeWriteChannel"):
+            self.state.stop_maa_task()
+        self.output.return_value = "[自动绑定] 已完成 3 个账号的绑定。\n".encode()
+        self.finish(ready_in=None)
+        self.assertEqual(self.state.rotation_summary, "已完成 3 个账号的绑定。")
+        self.assertEqual(self.state.qq_account_count, 3)
+        self.assertFalse(self.state.is_running)
 
     def test_unsupported_wake_still_runs_after_manual_resume(self) -> None:
         _, _, _, timer = self.enable_idle_rotation()

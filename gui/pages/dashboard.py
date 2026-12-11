@@ -250,6 +250,9 @@ class DashboardPage(ScrollArea):
         account_header.addWidget(account_icon)
         account_header.addWidget(StrongBodyLabel("QQ 账号", self.account_card))
         account_header.addSpacing(8)
+        self.btn_wegame_auto_bind = PushButton(FluentIcon.LINK, "自动绑定已登录的 QQ", self.account_card)
+        self.btn_wegame_auto_bind.setToolTip("按启用数量绑定 WeGame 快捷登录列表中的账号。首次绑定请保持桌面解锁。需要进入游戏核对角色时，程序可能短暂使用前台键鼠。")
+        account_header.addWidget(self.btn_wegame_auto_bind)
         self.btn_rotate = PushButton(FluentIcon.SYNC, "轮换收菜", self.account_card)
         self.btn_rotate.setToolTip("从账号 1 开始，每个启用的账号收菜并制造一次")
         self.btn_rotate_loop = PrimaryPushButton(FluentIcon.PLAY, "循环轮换收菜", self.account_card)
@@ -450,6 +453,7 @@ class DashboardPage(ScrollArea):
         self.btn_rotate.clicked.connect(lambda: self._on_start_rotation(loop=False))
         self.btn_rotate_loop.clicked.connect(lambda: self._on_start_rotation(loop=True))
         self.btn_native_profile.clicked.connect(self._edit_native_profile)
+        self.btn_wegame_auto_bind.clicked.connect(self.state.start_wegame_auto_bind)
         self.btn_native_launch.clicked.connect(self.state.start_native_launch_probe)
         self.btn_shell.clicked.connect(lambda: self.state.launch_cloud_shell())
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
@@ -510,19 +514,25 @@ class DashboardPage(ScrollArea):
             if local_client else "MaaFramework + WebView2 后台云游戏自动化 · 实时联机最高时薪制造 · 满仓保护（方案 A）"
         )
         self.btn_native_profile.setVisible(native)
+        self.btn_wegame_auto_bind.setVisible(native)
+        self.btn_wegame_auto_bind.setEnabled(not self.state.is_running)
         self.btn_native_launch.setVisible(native)
         self.btn_native_launch.setEnabled(not self.state.is_running)
         self.btn_shell.setVisible(not local_client)
         self.btn_exit_cloud.setVisible(not local_client)
         hint = "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
+        if native:
+            hint = (
+                f"WeGame 快捷登录列表准备好 {count} 个 QQ 后，点「自动绑定已登录的 QQ」。首次绑定请保持桌面解锁。"
+                "程序会依次启动游戏、核对角色并退出，必要时会短暂使用前台键鼠。"
+            )
         if background:
-            hint = "每个 QQ 首次绑定一次启动步骤。到点自动打开启动器并轮换，锁屏时等待解锁。"
             if self.state.gui_settings.get("native_foreground_entry") is True:
                 hint += " 进场优先使用后台。借用前台时，每次只操作一步就交还窗口。"
             if self.state.gui_settings.get("native_sleep_between_visits") is True:
                 hint += " 已开启定时唤醒。"
         elif native:
-            hint = "逐个绑定启动器步骤和角色 CN-UID。切号和收菜使用前台键鼠。"
+            hint += " 收菜时使用前台键鼠。"
             if self.state.gui_settings.get("native_sleep_between_visits") is True:
                 hint += " 已开启空闲收菜，循环会等键鼠空闲 5 分钟，每轮退游后预约唤醒。"
         self.account_hint.setText(hint)
@@ -655,6 +665,7 @@ class DashboardPage(ScrollArea):
         self.combo_account.setEnabled(not running)
         self.spin_account_count.setEnabled(not running)
         self.btn_native_profile.setEnabled(not running)
+        self.btn_wegame_auto_bind.setEnabled(not running)
         self.btn_native_launch.setEnabled(not running)
         rotation_available = not running and self.state.qq_slots_supported and (self.state.native_accounts or self.state.qq_account_count > 1)
         self.btn_rotate.setEnabled(rotation_available)

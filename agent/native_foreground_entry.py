@@ -143,15 +143,17 @@ def _restore_office(game, office):
         raise RuntimeError("Windows 未将焦点交还进场前的办公窗口")
 
 
-def _foreground_step(game, resource, tasker, recognizers, observed, verify_window, attempted):
-    if not can_borrow_foreground():
+def _foreground_step(game, resource, tasker, recognizers, observed, verify_window, attempted, *,
+                     idle_gate=None, read_page=None, action_label=None):
+    can_borrow = idle_gate or can_borrow_foreground
+    if not can_borrow():
         raise ForegroundEntryBusy("已保留当前账号，等待桌面空闲后执行进场操作")
     office = _window_identity(win32gui.GetForegroundWindow())
     if not office or office[2] == game.pid:
         raise RuntimeError("无法确认进场完成后应交还的办公窗口")
     last_input = win32api.GetLastInputInfo()
     verify_window()
-    if _window_identity(win32gui.GetForegroundWindow()) != office or not can_borrow_foreground():
+    if _window_identity(win32gui.GetForegroundWindow()) != office or not can_borrow():
         raise ForegroundEntryBusy("办公窗口或空闲状态变化，暂缓前台进场")
     was_topmost = win32gui.GetWindowLong(game.hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST
     if win32api.GetLastInputInfo() != last_input or _window_identity(win32gui.GetForegroundWindow()) != office:
@@ -175,7 +177,8 @@ def _foreground_step(game, resource, tasker, recognizers, observed, verify_windo
                 _, controller = _connect(game, resource, foreground=True)
                 # A stable background pair and a fresh DXGI frame must agree.
                 # A late change to a loading screen or dialog is never clicked.
-                current = _page(tasker, controller, recognizers, check, loading=True)
+                current = (read_page(controller, check) if read_page is not None
+                           else _page(tasker, controller, recognizers, check, loading=True))
                 if _stable(observed, current):
                     check()
                     if win32api.GetLastInputInfo() != last_input:
@@ -200,7 +203,7 @@ def _foreground_step(game, resource, tasker, recognizers, observed, verify_windo
             if not desktop_ready():
                 raise RuntimeError("桌面已锁定或断开，已暂停进场")
             _restore_office(game, office)
-            label = _ACTIONS[observed[0]] if sent else "重新检查进场页面（未操作）"
+            label = (action_label or _ACTIONS[observed[0]]) if sent else "重新检查进场页面（未操作）"
             print(f"[Runner] {label}，已交还办公窗口，前台用时 {time.monotonic() - started:.2f} 秒", flush=True)
     game.require_background()
     return sent

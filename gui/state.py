@@ -1104,6 +1104,12 @@ class AppState(QObject):
         if self.native_accounts and not self.is_running:
             self._start_tasks([RunnerTask(self.account_slot, "NativeBackgroundProbe", "检测后台画面与页面切换")])
 
+    def start_wegame_auto_bind(self) -> None:
+        if self.native_accounts and not self.is_running:
+            label = f"自动绑定 WeGame 的 {self.qq_account_count} 个 QQ"
+            self._set_rotation_summary(label)
+            self._start_tasks([RunnerTask(self.account_slot, "WeGameAutoBind", label)])
+
     def start_native_launch_probe(self) -> None:
         if not self.native_accounts or self.is_running:
             return
@@ -1111,7 +1117,7 @@ class AppState(QObject):
 
         slot = self.account_slot
         if not (native_profile_dir(slot, PROJECT_ROOT) / "profile.json").is_file():
-            hint = "请先点「绑定当前本地账号」，保存登录和启动步骤。"
+            hint = "WeGame 请点「自动绑定已登录的 QQ」。其他启动器请点「绑定当前本地账号」。"
             self._set_rotation_summary(f"账号 {slot} · {hint}")
             self.toast_requested.emit("info", f"账号 {slot} 尚未绑定", hint)
             return
@@ -1270,6 +1276,8 @@ class AppState(QObject):
         args = ["-X", "utf8", "-u", str(PROJECT_ROOT / "maa_runner.py"), "--account-slot", str(task.slot)]
         if task.name == "NativeBackgroundProbe":
             args = ["-X", "utf8", "-u", "-m", "agent.native_background_probe"]
+        elif task.name == "WeGameAutoBind":
+            args = ["-X", "utf8", "-u", "-m", "agent.wegame_auto_bind", "--count", str(self.qq_account_count)]
         elif task.name == "NativeLaunchProbe":
             args = ["-X", "utf8", "-u", "-m", "agent.native_launch_probe", "--account-slot", str(task.slot)]
             if self.native_background:
@@ -1323,7 +1331,7 @@ class AppState(QObject):
         qenv.insert("PYTHONUTF8", "1")
         qenv.insert("PYTHONIOENCODING", "utf-8")
         qenv.insert("PYTHONUNBUFFERED", "1")
-        if "--native-foreground-entry" in args or task.name == "NativeLaunchProbe":
+        if "--native-foreground-entry" in args or task.name in ("NativeLaunchProbe", "WeGameAutoBind"):
             qenv.insert(GUI_STOP_PIPE, "1")
         else:
             qenv.remove(GUI_STOP_PIPE)
@@ -1378,6 +1386,8 @@ class AppState(QObject):
 
     def _handle_runner_log(self, line: str) -> None:
         task = self._runner_task
+        if task and task.name == "WeGameAutoBind" and line.startswith("[自动绑定] "):
+            self._set_rotation_summary(line.removeprefix("[自动绑定] ").strip())
         if task and task.name == "NativeLaunchProbe":
             prefix = f"[启动测试] 账号 {task.slot} 启动失败："
             if line.startswith(prefix):
@@ -1445,10 +1455,27 @@ class AppState(QObject):
         self._poll_files(force=True)
 
     def _handle_task_result(self, task: RunnerTask, exit_code: int, *, crashed: bool) -> None:
-        if self._stop_requested:
+        # The user may press Stop just after the binding worker saved the
+        # profiles, before Qt delivers its final line and finished signal.
+        binding_saved = (task.name == "WeGameAutoBind" and not crashed and exit_code == 0
+                         and self.rotation_summary.startswith("已完成 "))
+        if self._stop_requested and not binding_saved:
             if task.name == "NativeLaunchProbe":
                 self._set_rotation_summary(f"账号 {task.slot} · 已停止启动测试")
+            elif task.name == "WeGameAutoBind":
+                self._set_rotation_summary("已停止自动绑定")
             self._finish_tasks(stopped=True)
+            return
+        if task.name == "WeGameAutoBind":
+            success = not crashed and exit_code == 0
+            result = self.rotation_summary
+            if success and not result.startswith("已完成"):
+                result = "自动绑定已完成"
+            elif not success and not result.startswith("失败"):
+                result = "自动绑定中断，请查看运行日志。"
+            self._set_rotation_summary(result)
+            self._finish_tasks()
+            self.toast_requested.emit("success" if success else "warning", task.label, result)
             return
         if task.name == "NativeLaunchProbe":
             success = not crashed and exit_code == 0
