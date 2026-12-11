@@ -86,8 +86,10 @@ class ForegroundEntryTests(unittest.TestCase):
         entry.enter_native_craft_overview(self.game, Mock(), **kwargs)
 
     def test_background_mode_and_optional_confirm_then_lobby_tab_while_busy(self):
+        self.page = entry._INTRO
         self.can_borrow.return_value = False
         self.transitions.update({
+            (entry._INTRO, False): entry._MODE,
             (entry._MODE, False): entry._CONFIRM, (entry._CONFIRM, False): entry._READY,
             (entry._READY, False): entry._BASE, (entry._BASE, False): entry._UPGRADE,
             (entry._UPGRADE, False): entry._OVERVIEW,
@@ -95,7 +97,8 @@ class ForegroundEntryTests(unittest.TestCase):
         tried = set()
         self.run_entry(attempted_background=tried)
         self.assertEqual(tried, set(entry._PAGES[:-1]))
-        self.assertEqual(self.inputs[2], (entry._READY, self.office, win32con.VK_TAB))
+        self.assertEqual(self.inputs[0], (entry._INTRO, self.office, "click"))
+        self.assertEqual(self.inputs[3], (entry._READY, self.office, win32con.VK_TAB))
         self.can_borrow.assert_not_called()
         self.gui.SetForegroundWindow.assert_not_called()
 

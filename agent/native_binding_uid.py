@@ -17,13 +17,13 @@ from agent.actions import read_native_watermark
 from agent.native_background import physical_pixels
 from agent.native_client import NativeClient, fits_720p_canvas
 from agent.native_focus import LaunchFocus
-from agent.native_foreground_entry import ForegroundEntryBusy, _connect, _foreground_step, _stable
+from agent.native_foreground_entry import ForegroundEntryBusy, _INTRO, _connect, _foreground_step, _stable
 from agent.native_mode_probe import _CONFIRM, _MODE, _mode_page, _watch_foreground
 from agent.native_power import can_borrow_foreground, desktop_ready
 
 
-_ENTRY = (_CONFIRM, _MODE, "ModeSelectFocusHazardCard", "ModeSelectSwitchToPermanentTab")
-_LABELS = dict(zip(_ENTRY, ("进入游戏", "前往游玩", "选择烽火地带", "切换常驻模式")))
+_ENTRY = (_INTRO, _CONFIRM, _MODE, "ModeSelectFocusHazardCard", "ModeSelectSwitchToPermanentTab")
+_LABELS = dict(zip(_ENTRY, ("继续烽火地带介绍", "进入游戏", "前往游玩", "选择烽火地带", "切换常驻模式")))
 
 
 def _recognize(tasker, resource, name, image):

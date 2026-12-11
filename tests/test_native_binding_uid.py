@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 import numpy as np
+from PIL import Image
 from maa.define import LoggingLevelEnum
 from maa.resource import Resource
 from maa.tasker import Tasker
@@ -17,6 +18,39 @@ from tests.test_native_maa import _make_synthetic_frame
 
 
 class BindingWatermarkTests(unittest.TestCase):
+    def test_intro_requires_hazard_caption_and_existing_continue_target(self):
+        folder = Path(self.enterContext(TemporaryDirectory(ignore_cleanup_errors=True)))
+        Toolkit.init_option(str(folder), {"logging": False})
+        Tasker.set_stdout_level(LoggingLevelEnum.Off)
+        Tasker.set_save_draw(False)
+        Tasker.set_save_on_error(False)
+        title = (97, 466, "烽火地带，连接通信...", 19)
+        button = (632, 683, "继续", 15)
+        good = _make_synthetic_frame(folder / "intro.png", [title, button])
+        ctrl = StaticImageController(good)
+        self.assertTrue(ctrl.post_connection().wait().succeeded)
+        resource = Resource()
+        self.assertTrue(resource.post_bundle(RESOURCE_DIR).wait().succeeded)
+        tasker = Tasker()
+        self.assertTrue(tasker.bind(resource, ctrl))
+        nodes = [(binding._INTRO, resource.get_node_object(binding._INTRO).recognition)]
+        frame = ctrl.screencap()
+        raw = np.asarray(Image.fromarray(frame).resize((960, 720)))
+        self.assertEqual(binding._render_marker(tasker, resource, raw, nodes), binding._INTRO)
+        uid, (name, point) = binding._observe(tasker, resource, frame, nodes)
+        self.assertIsNone(uid)
+        self.assertEqual(name, binding._INTRO)
+        self.assertTrue(620 <= point[0] <= 680 and 677 <= point[1] <= 712)
+        ctrl.touch_down = Mock(return_value=True)
+        job = tasker.post_task("NativeIdentityEntryStep", {binding._INTRO: {"post_delay": 0}}).wait()
+        self.assertTrue(job.succeeded)
+        self.assertEqual(job.get().nodes[-1].name, binding._INTRO)
+        ctrl.touch_down.assert_called_once()
+        for only in ([title], [button], [(97, 466, "烽火地带", 19), button]):
+            frame = StaticImageController(_make_synthetic_frame(folder / "partial.png", only)).screencap()
+            self.assertIsNone(binding._render_marker(tasker, resource, frame, nodes))
+            self.assertEqual(binding._observe(tasker, resource, frame, nodes), (None, (None, None)))
+
     def test_startup_in_original_aspect_waits_past_renderer_reset_before_fitting(self):
         now = 0.
         game = Mock(hwnd=17)

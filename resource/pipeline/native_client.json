@@ -51,6 +51,19 @@
         "roi": [305, 400, 670, 165],
         "action": "DoNothing"
     },
+    "NativeHazardIntroCaption": {
+        "recognition": "OCR",
+        "expected": "^烽火地带[，,、：:\\s]*连接通信[.。…\\s]*$",
+        "roi": [35, 396, 440, 160],
+        "action": "DoNothing"
+    },
+    "NativeHazardIntroContinue": {
+        "recognition": "And",
+        "all_of": ["NativeHazardIntroCaption", "PopupEventContinueOCR"],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 1200
+    },
     "NativeIdentityEntryStep": {
         "recognition": "DirectHit",
         "action": "DoNothing",
@@ -58,6 +71,7 @@
         "post_delay": 0,
         "next": [
             "NativeSessionDisplaced",
+            "NativeHazardIntroContinue",
             "ModeSelectConfirmEnterHazard",
             "ModeSelectEnterHazard",
             "ModeSelectFocusHazardCard",
@@ -78,6 +92,7 @@
         "next": [
             "NativeSessionDisplaced",
             "BlackSiteCraftPageReady",
+            "[JumpBack]NativeHazardIntroContinue",
             "[JumpBack]PopupDismissEscMenu",
             "[JumpBack]PopupDismissObservationNotice",
             "[JumpBack]ReadyRoomPressTab",

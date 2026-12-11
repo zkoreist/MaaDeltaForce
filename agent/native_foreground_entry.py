@@ -22,8 +22,10 @@ _DISPLACED = "NativeSessionDisplaced"
 _OVERVIEW = "BlackSiteCraftPageReady"
 _UPGRADE = "BlackSiteClickUpgradeCraftTab"
 _BASE = "BlackSiteClickTopTab"
-_PAGES = (_MODE, _CONFIRM, _READY, _BASE, _UPGRADE, _OVERVIEW)
-_ACTIONS = {_MODE: "前往游玩", _CONFIRM: "进入游戏", _READY: "打开备战导航", _BASE: "进入特勤处", _UPGRADE: "打开升级制造"}
+_INTRO = "NativeHazardIntroContinue"
+_PAGES = (_INTRO, _MODE, _CONFIRM, _READY, _BASE, _UPGRADE, _OVERVIEW)
+_ACTIONS = {_INTRO: "继续烽火地带介绍", _MODE: "前往游玩", _CONFIRM: "进入游戏", _READY: "打开备战导航",
+            _BASE: "进入特勤处", _UPGRADE: "打开升级制造"}
 
 
 class ForegroundEntryBusy(RuntimeError):
@@ -32,7 +34,7 @@ class ForegroundEntryBusy(RuntimeError):
 
 def _recognizers(resource):
     mode = dict(_mode_recognizers(resource))
-    order = (_DISPLACED, _OVERVIEW, _CONFIRM, _UPGRADE, _BASE, _MODE, _READY)
+    order = (_DISPLACED, _INTRO, _OVERVIEW, _CONFIRM, _UPGRADE, _BASE, _MODE, _READY)
     return [(name, mode[name] if name in mode else resource.get_node_object(name).recognition)
             for name in order]
 
