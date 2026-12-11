@@ -410,6 +410,8 @@ def main() -> int:
         help="多账号循环专用：沿用该账号的连续导航重试次数，回报下一次唤醒时间",
     )
     parser.add_argument("--rotation-peer-due-at", type=float, help="其他轮换账号的最早唤醒时间戳")
+    parser.add_argument("--native-sleep-between-visits", action="store_true",
+                        help="本地空闲收菜：每轮完成后退出游戏，将下次到期时间交给桌面调度器")
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
     parser.add_argument(
         "--task",
@@ -439,6 +441,8 @@ def main() -> int:
         parser.error("--rotation-peer-due-at 需要 --rotation-loop-step")
     prod_cloud = args.env == "prod" and args.controller in (None, "cloud")
     native_rotation = args.env == "prod" and args.controller == "native" and args.finish_and_close
+    if args.native_sleep_between_visits and not (native_rotation and args.rotation_loop_step is not None):
+        parser.error("--native-sleep-between-visits 仅用于 prod native 的 --finish-and-close 和 --rotation-loop-step")
     if (args.account_slot != DEFAULT_ACCOUNT_SLOT or strict) and not (prod_cloud or native_rotation):
         parser.error("额外账号须使用 prod 云游戏，或使用 prod native 的 --finish-and-close 本地账号轮换")
     if strict and (
@@ -510,16 +514,31 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
     print(f"[Runner][{args.env.upper()}] 资源加载完成，已加载节点数: {len(resource.node_list)}")
 
     if strict and args.controller == "native":
-        from agent.native_client import NativeClient, exclusive_native_rotation, game_window, require_stopped_game
+        from agent.native_client import NativeClient, exclusive_native_rotation, game_process_running, game_window, require_stopped_game
         from agent.native_launcher import launch_native_profile, load_native_profile
 
         resources.enter_context(exclusive_native_rotation())
         profile = load_native_profile(account.slot, root=PROJECT_ROOT)
-        require_stopped_game()
-        hwnd = launch_native_profile(profile, game_window)
+        if args.native_sleep_between_visits:
+            from agent.native_power import keep_awake_for_visit, visit_can_start
+
+            if game_process_running():
+                print("[Runner] 本会话已有游戏进程，将在游戏退出后重新检查")
+                return AccountRunExit.DESKTOP_UNAVAILABLE
+            if not visit_can_start():
+                print("[Runner] 桌面尚未空闲或已锁定，将在桌面可用时重新检查")
+                return AccountRunExit.DESKTOP_UNAVAILABLE
+            resources.enter_context(keep_awake_for_visit())
+            hwnd = launch_native_profile(profile, game_window, shared_desktop=True)
+        else:
+            require_stopped_game()
+            hwnd = launch_native_profile(profile, game_window)
         native_client = NativeClient(hwnd)
         resources.callback(native_client.release)
         orchestrator.native_uid = profile.uid
+        if args.native_sleep_between_visits:
+            native_client.wait_for_foreground()
+            orchestrator.before_native_input = native_client.require_foreground
 
     stop_requested = False
 
@@ -610,6 +629,8 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                     cap_param["rotation_peer_due_at"] = args.rotation_peer_due_at
                 if native_client is not None:
                     cap_param["native_rotation"] = True
+                    if args.native_sleep_between_visits:
+                        cap_param["native_sleep_between_visits"] = True
                 else:
                     override.update(ROTATION_LOGIN_OVERRIDE)
             override[args.task] = {"custom_action_param": cap_param}
@@ -623,6 +644,8 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         orchestrator.last_sleep_request = None
         if native_client is not None:
             native_client.check_window()
+            if args.native_sleep_between_visits:
+                native_client.require_foreground()
         elif strict:
             window = _account_cloud_window(account.slot, exclusive=args.finish_and_close)
             if window is None or window[0] != hwnd:
@@ -634,6 +657,12 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 status = job.status
                 if status.done:
                     break
+                if args.native_sleep_between_visits:
+                    try:
+                        native_client.require_foreground()
+                    except RuntimeError:
+                        tasker.post_stop().wait()
+                        raise
                 if not status.pending and not status.running:
                     raise RuntimeError("MaaFramework 未成功提交任务")
                 time.sleep(0.2)
@@ -641,7 +670,10 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 tasker.post_stop().wait()
                 return AccountRunExit.UNSAFE_TO_SWITCH
             if native_client is not None:
-                native_client.finish(tasker)
+                if args.native_sleep_between_visits:
+                    native_client.finish(tasker, shared_desktop=True)
+                else:
+                    native_client.finish(tasker)
                 result = orchestrator.last_cycle_status
                 if not job.succeeded and result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL):
                     result = AccountRunExit.FAILED

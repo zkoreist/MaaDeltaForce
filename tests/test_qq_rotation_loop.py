@@ -5,7 +5,7 @@ import unittest
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication, QProcess
 
@@ -66,6 +66,99 @@ class RotationLoopTests(unittest.TestCase):
     def tick_after(self, seconds: int) -> None:
         self.clock.return_value += seconds
         self.state._tick_timer.timeout.emit()
+
+    def enable_idle_rotation(self):
+        from agent import native_power
+        self.state.save_gui_settings({"controller": "native", "native_sleep_between_visits": True})
+        self.state.set_qq_account_count(2)
+        self.enterContext(patch("agent.native_launcher.validate_native_profiles"))
+        self.game_running = self.enterContext(patch("agent.native_client.game_process_running", return_value=False))
+        ready = self.enterContext(patch.object(native_power, "desktop_ready", return_value=True))
+        idle = self.enterContext(patch.object(native_power, "idle_seconds", return_value=600))
+        display = self.enterContext(patch.object(native_power, "display_in_use", return_value=False))
+        timer = self.enterContext(patch.object(native_power, "NativeWakeTimer", side_effect=lambda _: Mock()))
+        return ready, idle, display, timer
+
+    def test_idle_rotation_waits_for_user_lock_and_display_then_arms_earliest_deadline(self) -> None:
+        ready, idle, display, timer = self.enable_idle_rotation()
+        idle.return_value = 20
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        timer.assert_called_once_with(self.clock.return_value + 280)
+        idle_timer = self.state._native_wake_timer
+        self.assertFalse(self.launched_slots())
+        ready.return_value = False
+        self.tick_after(280)
+        idle_timer.close.assert_called_once()
+        self.assertIn("解锁", self.state.rotation_summary)
+        self.assertFalse(self.launched_slots())
+        ready.return_value = True
+        idle.return_value = 600
+        display.return_value = True
+        self.tick_after(3)
+        self.assertIn("演示", self.state.rotation_summary)
+        self.assertFalse(self.launched_slots())
+        display.return_value = False
+        self.game_running.return_value = True
+        self.tick_after(10)
+        self.assertIn("游戏退出", self.state.rotation_summary)
+        self.assertFalse(self.launched_slots())
+        self.game_running.return_value = False
+        self.tick_after(15)
+        self.assertEqual(self.launched_slots(), [1])
+        self.assertIn("--native-sleep-between-visits", self.start.call_args.args[1])
+        self.finish(ready_in=7200)
+        self.finish(ready_in=3600)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        timer.assert_called_with(self.clock.return_value + 3600)
+        deadline_timer = self.state._native_wake_timer
+        self.tick_after(3605)  # Windows resumes after this slot's deadline.
+        deadline_timer.close.assert_called_once()
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+        self.finish(ready_in=900)
+        final_timer = self.state._native_wake_timer
+        self.state.stop_maa_task()
+        final_timer.close.assert_called_once()
+        self.tick_after(7200)
+        self.assertFalse(self.state.is_running)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+
+    def test_desktop_change_before_launch_keeps_the_pending_account(self) -> None:
+        self.enable_idle_rotation()
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        for _ in range(7):
+            self.finish(AccountRunExit.DESKTOP_UNAVAILABLE)
+            self.assertIsNone(self.state._runner_proc)
+            self.assertEqual(self.state._rotation_schedule.next_account(), (1, 0))
+            self.tick_after(3)
+        self.assertEqual(set(self.launched_slots()), {1})
+        self.finish()
+        self.assertEqual(self.launched_slots()[-1], 2)
+
+    def test_unsupported_wake_still_runs_after_manual_resume(self) -> None:
+        _, _, _, timer = self.enable_idle_rotation()
+        timer.side_effect = OSError("wake timers unavailable")
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.finish(ready_in=1000)
+        self.finish(ready_in=300)
+        self.assertIn("自行唤醒", self.state.rotation_summary)
+        self.tick_after(299)
+        self.assertEqual(self.launched_slots(), [1, 2])
+        self.tick_after(501)
+        self.assertEqual(self.launched_slots(), [1, 2, 2])
+
+    def test_idle_option_is_limited_to_bound_native_loops(self) -> None:
+        ready, _, _, timer = self.enable_idle_rotation()
+        self.state.set_qq_account_count(1)
+        self.state.start_maa_task("BlackSiteCraftLoopEntry", "当前账号无人值守循环")
+        self.start.assert_not_called()  # Missing binding must not fall back to an attached foreground game.
+        self.state.start_qq_rotation(self.ENTRY)
+        self.assertNotIn("--native-sleep-between-visits", self.start.call_args.args[1])
+        self.finish()
+        self.state.save_gui_settings({"controller": "cloud"})
+        self.state.start_qq_rotation(self.ENTRY, loop=True)
+        self.assertNotIn("--native-sleep-between-visits", self.start.call_args.args[1])
+        ready.assert_not_called()
+        timer.assert_not_called()
 
     def test_native_loop_runs_one_or_five_profiles_without_cloud_cleanup(self) -> None:
         self.state.save_gui_settings({"controller": "native"})

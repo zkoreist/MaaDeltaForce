@@ -506,10 +506,12 @@ class DashboardPage(ScrollArea):
         self.btn_native_profile.setVisible(native)
         self.btn_shell.setVisible(not local_client)
         self.btn_exit_cloud.setVisible(not local_client)
-        self.account_hint.setText(
-            "逐个绑定本地启动器的选账号步骤和游戏 CN-UID，再点击轮换。轮换期间需要使用前台鼠标和键盘。"
-            if native else "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
-        )
+        hint = "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
+        if native:
+            hint = "逐个绑定启动器步骤和角色 CN-UID。切号和收菜使用前台键鼠。"
+            if self.state.gui_settings.get("native_sleep_between_visits") is True:
+                hint += " 已开启空闲收菜，循环会等键鼠空闲 5 分钟，每轮退游后预约唤醒。"
+        self.account_hint.setText(hint)
         multiple_accounts = self.state.qq_slots_supported and count > 1
         self.btn_loop.setText("当前账号无人值守循环" if multiple_accounts else "启动无人值守循环")
         self.spin_account_count.blockSignals(True)

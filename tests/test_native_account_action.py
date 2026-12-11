@@ -11,7 +11,7 @@ from maa.toolkit import Toolkit
 
 import test_native_maa as fixtures
 from agent.accounts import AccountRunExit
-from agent.actions import BlackSiteCraftOrchestrator, NATIVE_ENTRY_OVERRIDE
+from agent.actions import BlackSiteCraftOrchestrator, CycleWait, NATIVE_ENTRY_OVERRIDE
 
 
 class NativeAccountActionTests(unittest.TestCase):
@@ -35,6 +35,26 @@ class NativeAccountActionTests(unittest.TestCase):
         self.ctx.run_task.assert_called_once_with("NativeIdentityEntryStep")
         self.action._run_one_cycle.assert_called_once()
         self.assertFalse(self.action.last_exit_confirmed)
+
+    def test_shared_desktop_exits_even_for_short_wait_or_auto_exit_disabled(self):
+        params = {"native_rotation": True, "native_sleep_between_visits": True,
+                  "rotation_nav_retries": 0, "rotation_peer_due_at": None}
+        self.action._verify_native_identity = Mock()
+        self.action._sleep_with_keepalive = Mock(side_effect=AssertionError("held the desktop during a wait"))
+        for seconds, auto_exit, expected in ((45, True, 45), (2400, False, 2400), (2400, True, 2250)):
+            with self.subTest(seconds=seconds, auto_exit=auto_exit), patch("agent.actions.time.time", return_value=100):
+                self.action._cycle_wait = Mock(return_value=CycleWait(seconds, 600, 150, auto_exit))
+                self.assertTrue(self.action._run_rotation_step(self.ctx, params, 0, close_only=False).success)
+                self.assertEqual(self.action.last_sleep_request, {"next_run_at": 100 + expected, "nav_retries": 0})
+                self.action._run_one_cycle.assert_called_once()
+                self.action._run_one_cycle.reset_mock()
+        self.action._sleep_with_keepalive.assert_not_called()
+
+    def test_lost_foreground_stops_pending_click_after_recognition(self):
+        self.action.before_native_input = Mock(side_effect=RuntimeError("桌面不可用"))
+        with self.assertRaises(RuntimeError):
+            self.action._click(self.ctx, 200, 300)
+        self.ctx.run_action.assert_not_called()
 
     def test_wrong_uid_same_prefix_never_starts_cycle(self):
         self.action._read_native_uid = Mock(return_value="12345678901")

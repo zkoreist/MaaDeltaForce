@@ -6,6 +6,7 @@ import re
 import time
 import traceback
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -157,17 +158,24 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self.last_cycle_status = AccountRunExit.FAILED
         self.last_exit_confirmed = False
         self.native_uid: str | None = None
+        self.before_native_input: Callable[[], None] | None = None
         self._consecutive_nav_retries = 0
 
     # ---------- MaaFramework 原子操作封装（全 720p 坐标） ----------
 
+    def _check_native_input(self) -> None:
+        if self.before_native_input is not None:
+            self.before_native_input()
+
     def _grab_image(self, context: Context) -> np.ndarray:
+        self._check_native_input()
         img = context.tasker.controller.post_screencap().wait().get()
         if img is None:
             raise RuntimeError("MaaFramework 截图失败（返回 None）")
         return img
 
     def _click(self, context: Context, x: int, y: int, post_delay_ms: int = 250) -> None:
+        self._check_native_input()
         result = context.run_action(
             "BlackSiteClickAt",
             pipeline_override={
@@ -181,6 +189,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             raise RuntimeError(f"点击失败: ({x}, {y})")
 
     def _hover(self, context: Context, x: int, y: int) -> None:
+        self._check_native_input()
         context.run_action(
             "BlackSiteHoverAt",
             pipeline_override={
@@ -192,6 +201,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         )
 
     def _scroll_down(self, context: Context) -> None:
+        self._check_native_input()
         context.run_action(
             "BlackSiteScrollListDown",
             pipeline_override={
@@ -202,9 +212,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
         )
 
     def _press_esc(self, context: Context) -> None:
+        self._check_native_input()
         context.run_action("BlackSitePressEsc")
 
     def _press_space(self, context: Context) -> None:
+        self._check_native_input()
         context.run_action("BlackSitePressSpace")
 
     # ---------- 识别辅助 ----------
@@ -629,6 +641,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             box = getattr(confirm.best_result, "box", None)
         if box is None:
             return False
+        self._check_native_input()
         result = context.run_action("BlackSiteDismissPopupConfirm", box=box)
         if not result or not result.success:
             raise RuntimeError("提示弹窗确认按钮点击失败")
@@ -693,6 +706,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 raise SecurityVerifyRequiredError(sec_hint)
             if allow_enter and self._is_outside_blacksite(context, img):
                 print("[MaaCraft] 检测到已不在特勤处内（大厅/ESC菜单），调用 EnterBlackSiteEntry 自动返回...")
+                self._check_native_input()
                 context.run_task("EnterBlackSiteEntry")
                 img = self._grab_image(context)
                 if self._is_on_craft_page(context, img):
@@ -707,6 +721,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         img = self._grab_image(context)
         if allow_enter and not self._is_on_craft_page(context, img):
             print("[MaaCraft] 多次返回未见特勤处主界面，调用 EnterBlackSiteEntry 兜底恢复...")
+            self._check_native_input()
             context.run_task("EnterBlackSiteEntry")
             img = self._grab_image(context)
         return img
@@ -978,6 +993,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     pipeline_override=ROTATION_LOGIN_OVERRIDE,
                 )
             else:
+                self._check_native_input()
                 context.run_task("EnterBlackSiteEntry")
             img = self._grab_image(context)
             if not self._is_on_craft_page(context, img):
@@ -1226,6 +1242,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
             else:
                 previous_match = False
                 # 进入游戏的模式选择界面可能还没有水印，只允许既有的多锚点入口。
+                self._check_native_input()
                 context.run_task("NativeIdentityEntryStep")
             time.sleep(0.5)
         raise NativeIdentityError("未能确认绑定账号的游戏 UID")
@@ -1266,7 +1283,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     wait = self._cycle_wait(params, remain_times, stash_full, failed)
                     next_run_at = time.time() + wait.next_visit_delay
                     peer_due = params.get("rotation_peer_due_at", 0.0)
-                    if not wait.should_exit and (peer_due is None or next_run_at < peer_due):
+                    keep_online = not params.get("native_sleep_between_visits") and not wait.should_exit
+                    if keep_online and (peer_due is None or next_run_at < peer_due):
                         self._sleep_with_keepalive(context, wait.wait_sec, int(params.get("keepalive_interval", 180)))
                         # 系统休眠或时钟调整可能让其他账号在等待期间也已到期。
                         if peer_due is None or time.time() < peer_due:

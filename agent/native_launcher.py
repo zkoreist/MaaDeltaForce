@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -414,7 +415,8 @@ def _hover_matches(hwnd: int, point: tuple[int, int], size: tuple[int, int], ste
     return _same_control(step.image, _grab_rect(x, y, *size))
 
 
-def _click_if_matches(step: LauncherStep, game_window: Callable[[], int | None]) -> bool:
+def _click_if_matches(step: LauncherStep, game_window: Callable[[], int | None],
+                      *, can_activate: Callable[[], bool] | None = None) -> bool:
     import pywintypes
     import win32api
     import win32con
@@ -434,6 +436,8 @@ def _click_if_matches(step: LauncherStep, game_window: Callable[[], int | None])
         hwnd = windows[0]
     _ensure_input_allowed(hwnd)
     if not active:
+        if can_activate is not None and not can_activate():
+            return False
         try:
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -528,11 +532,37 @@ def _start_launcher(path: Path) -> None:
         raise
 
 
-def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int | None]) -> int:
+def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int | None], *, shared_desktop: bool = False) -> int:
     """Launch through the calibrated UI. The caller must verify the in-game UID before crafting."""
     import pywintypes
 
-    if game_window():
+    def checked_game_window() -> int | None:
+        if shared_desktop:
+            from agent.native_power import desktop_ready
+            if not desktop_ready():
+                raise RuntimeError("桌面已锁定或会话已断开，已停止操作启动器。请检查游戏状态，然后重新开始循环")
+        return game_window()
+
+    launcher_exes = {step.exe for step in profile.steps}
+
+    def can_activate() -> bool:
+        from agent.native_power import DESKTOP_IDLE_SECONDS, idle_seconds
+        import win32gui
+
+        foreground = win32gui.GetForegroundWindow()
+        if not foreground:
+            return False  # 窗口正在交接
+        if _window_exe(foreground) in launcher_exes:
+            return True
+        idle = idle_seconds()
+        if index == 0 and idle is not None and idle >= DESKTOP_IDLE_SECONDS:
+            return True  # 只允许从空闲桌面首次进入已保存的启动器
+        if win32gui.GetClassName(foreground) in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            return False
+        raise RuntimeError("其他应用已在前台，已停止操作启动器。请检查游戏状态，然后重新开始循环")
+
+    click_if_matches = partial(_click_if_matches, can_activate=can_activate) if shared_desktop else _click_if_matches
+    if checked_game_window():
         raise RuntimeError("已有本地游戏窗口，请先退出，避免接管其他账号")
     if any(not _launcher_window(step.exe, profile.launcher) for step in profile.steps):
         raise ValueError("配置包含其他应用的窗口，请重新录制启动器")
@@ -545,12 +575,12 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
             candidates = starts if index == 0 else (index,)
             deadline = time.monotonic() + STEP_TIMEOUT
             while time.monotonic() < deadline:
-                if game_window():
+                if checked_game_window():
                     raise RuntimeError("已出现未预期的游戏窗口，已停止操作启动器")
                 clicked = None
                 for i in candidates:
                     try:
-                        if _click_if_matches(profile.steps[i], game_window):
+                        if click_if_matches(profile.steps[i], checked_game_window):
                             clicked = i
                             break
                     except pywintypes.error:
@@ -565,7 +595,7 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
             time.sleep(0.35)
         deadline = time.monotonic() + GAME_START_TIMEOUT
         while time.monotonic() < deadline:
-            hwnd = game_window()
+            hwnd = checked_game_window()
             if hwnd:
                 return hwnd
             time.sleep(0.5)

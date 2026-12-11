@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
@@ -93,6 +94,21 @@ class SettingsPage(ScrollArea):
         c_ctrl.add_control(self.combo_ctrl)
         grp_auto.addSettingCard(c_ctrl)
         self._cards.append(c_ctrl)
+
+        self.native_sleep_card = SettingsRowCard(
+            "空闲收菜 · 定时唤醒",
+            "桌面解锁、键鼠空闲 5 分钟后才收菜，演示或保持亮屏时顺延。每号收完即退，下次到点请求唤醒。",
+            container,
+        )
+        self.native_sleep_card.setMinimumHeight(72)
+        self.sw_native_sleep = SwitchButton(self.native_sleep_card)
+        self.sw_native_sleep.setAccessibleName("空闲收菜 · 定时唤醒")
+        self.native_sleep_card.add_control(self.sw_native_sleep)
+        self.btn_power_settings = PushButton(FluentIcon.SETTING, "Windows 电源设置", self.native_sleep_card)
+        self.btn_power_settings.setToolTip("可在 Windows 中设置空闲多久进入睡眠。控制台会为下次收菜请求唤醒。")
+        self.native_sleep_card.add_control(self.btn_power_settings)
+        grp_auto.addSettingCard(self.native_sleep_card)
+        self._cards.append(self.native_sleep_card)
 
         self.spin_cdp = SpinBox(container)
         self.spin_cdp.setRange(1024, 65535)
@@ -248,6 +264,7 @@ class SettingsPage(ScrollArea):
                 self.combo_ctrl.setCurrentIndex(ctrl_map.get(str(gs.get("controller", "auto")), 0))
             self.spin_cdp.setValue(int(gs.get("cdp_port", 9229)))
             self.sw_draw.setChecked(bool(gs.get("save_draw", False)))
+            self._sync_native_sleep(gs)
 
             theme_map = {"dark": 0, "light": 1, "auto": 2}
             self.combo_theme.setCurrentIndex(theme_map.get(str(gs.get("theme", "dark")), 0))
@@ -266,6 +283,8 @@ class SettingsPage(ScrollArea):
         self.combo_ctrl.currentIndexChanged.connect(self._on_ctrl_changed)
         self.spin_cdp.valueChanged.connect(self._schedule_cdp_save)
         self.sw_draw.checkedChanged.connect(self._on_draw_changed)
+        self.sw_native_sleep.checkedChanged.connect(self._on_native_sleep_changed)
+        self.btn_power_settings.clicked.connect(self._open_power_settings)
 
         self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
         self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
@@ -282,6 +301,7 @@ class SettingsPage(ScrollArea):
         self.state.update_check_finished.connect(self._on_update_check_done)
         self.state.update_check_failed.connect(self._on_update_check_done)
         self.state.settings_updated.connect(self._sync_close_action_combo)
+        self.state.settings_updated.connect(self._sync_native_sleep)
         self.state.account_about_to_change.connect(self._flush_pending_account_settings)
         self.state.account_changed.connect(lambda _: self._load_values())
         self.state.task_state_changed.connect(self._update_task_controls)
@@ -297,6 +317,7 @@ class SettingsPage(ScrollArea):
     def _update_task_controls(self, running: bool, _label: str) -> None:
         self.combo_ctrl.setEnabled(not running)
         self.spin_cdp.setEnabled(not running)
+        self.sw_native_sleep.setEnabled(not self.state.rotation_running)
         if running and self.state.rotation_running:
             self._flush_pending_account_settings()
         for widget in (self.sw_auto_exit, self.spin_keepalive, self.spin_retry, self.edit_webhook):
@@ -318,6 +339,23 @@ class SettingsPage(ScrollArea):
         self.combo_close_action.blockSignals(True)
         self.combo_close_action.setCurrentIndex(idx)
         self.combo_close_action.blockSignals(False)
+
+    def _sync_native_sleep(self, gs: dict) -> None:
+        self.native_sleep_card.setVisible(self.state.native_accounts)
+        self.sw_native_sleep.blockSignals(True)
+        self.sw_native_sleep.setChecked(gs.get("native_sleep_between_visits") is True)
+        self.sw_native_sleep.blockSignals(False)
+        self.sw_native_sleep.setEnabled(not self.state.rotation_running)
+
+    def _on_native_sleep_changed(self, checked: bool) -> None:
+        if self._loading or not self.state.native_accounts or self.state.rotation_running:
+            return
+        self.state.save_gui_settings({"native_sleep_between_visits": checked})
+        self._mark_saved()
+
+    def _open_power_settings(self) -> None:
+        if not QDesktopServices.openUrl(QUrl("ms-settings:powersleep")):
+            self.state.toast_requested.emit("warning", "无法打开 Windows 电源设置", "请在 Windows 设置中搜索「睡眠」。")
 
     def _on_ctrl_changed(self, idx: int) -> None:
         if self._loading:

@@ -4,7 +4,7 @@ import io
 import json
 import sys
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import maa_runner
-from agent import native_client, native_launcher
+from agent import native_client, native_launcher, native_power
 from agent.accounts import AccountPaths, AccountRunExit, ROTATION_PLAN_PREFIX
 from agent.actions import BlackSiteCraftOrchestrator
 
@@ -76,12 +76,74 @@ class NativeRunnerTests(unittest.TestCase):
         result = action.run(ctx, SimpleNamespace(custom_action_param=json.dumps(params)))
         return SimpleNamespace(status=SimpleNamespace(done=True), succeeded=result.success)
 
-    def invoke(self):
+    def invoke(self, *extra_args):
         args = ["maa_runner.py", "--controller", "native", "--account-slot", "5", "--finish-and-close",
                 "--rotation-loop-step", "2", "--rotation-peer-due-at", "0"]
-        with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as output:
+        with patch.object(sys, "argv", [*args, *extra_args]), redirect_stdout(io.StringIO()) as output:
             status = maa_runner.main()
         return status, output.getvalue()
+
+    def test_idle_visit_yields_before_launch_and_holds_no_power_request_if_user_returned(self):
+        with patch.object(native_power, "visit_can_start", return_value=False), patch.object(native_power, "keep_awake_for_visit") as awake:
+            status, output = self.invoke("--rotation-loop-step", "0", "--native-sleep-between-visits")
+        self.assertEqual(status, AccountRunExit.DESKTOP_UNAVAILABLE)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        awake.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_idle_visit_holds_power_request_through_launch_and_confirmed_shutdown(self):
+        order = []
+
+        @contextmanager
+        def keep_awake():
+            order.append("awake")
+            try:
+                yield
+            finally:
+                order.append("release")
+
+        def start(profile, game_window, *, shared_desktop):
+            self.assertTrue(shared_desktop)
+            order.append("launch")
+            return 42
+
+        self.launch.side_effect = start
+        self.bound.finish.side_effect = lambda tasker, shared_desktop: order.append("close" if shared_desktop else "unsafe")
+        with patch.object(native_power, "visit_can_start", return_value=True), patch.object(native_power, "keep_awake_for_visit", keep_awake):
+            status, output = self.invoke("--native-sleep-between-visits")
+        self.assertEqual(status, AccountRunExit.FINISHED)
+        self.assertIn(ROTATION_PLAN_PREFIX, output)
+        self.assertEqual(order, ["awake", "launch", "close", "release"])
+        self.bound.wait_for_foreground.assert_called_once()
+
+    def test_user_game_defers_idle_visit_without_consuming_the_account(self):
+        self.processes.return_value = [(4, 2345, "DeltaForceClient.exe", None)]
+        with patch.object(native_power, "keep_awake_for_visit") as awake:
+            status, output = self.invoke("--native-sleep-between-visits")
+        self.assertEqual(status, AccountRunExit.DESKTOP_UNAVAILABLE)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.launch.assert_not_called()
+        awake.assert_not_called()
+
+    def test_user_switch_during_running_job_stops_inputs_without_closing_game_or_rescheduling(self):
+        self.tasker.post_task.side_effect = None
+        self.tasker.post_task.return_value = SimpleNamespace(status=SimpleNamespace(done=False, running=True, pending=False))
+        self.bound.require_foreground.side_effect = [None, RuntimeError("其他应用在前台")]
+        with patch.object(native_power, "visit_can_start", return_value=True), patch.object(native_power, "keep_awake_for_visit", nullcontext):
+            status, output = self.invoke("--native-sleep-between-visits")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.assertIn("其他应用在前台", output)
+        self.tasker.post_stop.assert_called_once()
+        self.bound.finish.assert_not_called()
+        self.bound.release.assert_called_once()
+
+    def test_idle_flag_requires_managed_native_loop(self):
+        for args in ([], ["--controller", "native", "--finish-and-close"],
+                     ["--controller", "cloud", "--finish-and-close", "--rotation-loop-step", "0"]):
+            with (self.subTest(args=args), patch.object(sys, "argv", ["runner", *args, "--native-sleep-between-visits"]),
+                  redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                maa_runner.main()
 
     def run_local(self):
         status, output = self.invoke()
@@ -131,12 +193,38 @@ class NativeClientExitTests(unittest.TestCase):
         self.game.hwnd = 42
         self.game.pid = 123
         self.game.process = Mock()
+        self.game._foreground_lost = False
         self.post = self.enterContext(patch.object(native_client.win32gui, "PostMessage"))
         self.window = self.enterContext(patch.object(native_client, "game_window", return_value=42))
         self.pid = self.enterContext(patch.object(native_client.win32process, "GetWindowThreadProcessId", return_value=(1, 123)))
         self.wait = self.enterContext(patch.object(native_client.win32event, "WaitForSingleObject",
                                                   return_value=native_client.win32event.WAIT_TIMEOUT))
         self.tasker = Mock()
+
+    def test_owned_game_popup_is_valid_and_lost_foreground_latches(self):
+        with patch.object(native_power, "desktop_ready", return_value=True), patch("win32gui.GetForegroundWindow", return_value=777):
+            self.game.require_foreground()  # separate menu hwnd, same bound process
+            self.pid.return_value = (1, 999)
+            with self.assertRaisesRegex(RuntimeError, "已停止本轮输入"):
+                self.game.require_foreground()
+            self.pid.return_value = (1, 123)
+            with self.assertRaises(RuntimeError):
+                self.game.require_foreground()
+
+    def test_lock_during_exit_confirmation_does_not_click_another_window(self):
+        with patch.object(self.game, "require_foreground", side_effect=[None, RuntimeError("桌面已锁定")]):
+            with self.assertRaises(RuntimeError):
+                self.game.finish(self.tasker, shared_desktop=True)
+        self.post.assert_called_once()
+        self.tasker.post_task.assert_not_called()
+
+    def test_focus_change_while_matching_exit_dialog_stops_confirmation_job(self):
+        self.tasker.post_task.return_value.status = SimpleNamespace(done=False, pending=False, running=True)
+        with patch.object(self.game, "require_foreground", side_effect=[None, None, RuntimeError("失去前台")]):
+            with self.assertRaisesRegex(RuntimeError, "失去前台"):
+                self.game.finish(self.tasker, shared_desktop=True)
+        self.tasker.post_task.assert_called_once_with("NativeConfirmClientExit")
+        self.tasker.post_stop.assert_called_once()
 
     def test_vanished_window_is_insufficient_while_process_still_runs(self):
         self.window.side_effect = [42, None]

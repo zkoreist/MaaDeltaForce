@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QTimer, Signal
 from PySide6.QtGui import QImage
@@ -48,6 +48,9 @@ from launch_cloud_shell import (
     detect_dead_local_system_proxy,
     is_webview2_installed,
 )
+
+if TYPE_CHECKING:
+    from agent.native_power import NativeWakeTimer
 
 
 GUI_SETTINGS_PATH = PROJECT_ROOT / "config" / "gui_settings.json"
@@ -112,6 +115,7 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "qq_account_slot": DEFAULT_ACCOUNT_SLOT,
     "native_account_count": 1,
     "native_account_slot": DEFAULT_ACCOUNT_SLOT,
+    "native_sleep_between_visits": False,
 }
 
 ACCOUNT_RUN_LABELS = {
@@ -121,6 +125,7 @@ ACCOUNT_RUN_LABELS = {
     AccountRunExit.NEEDS_SECURITY_VERIFICATION: "待安全验证",
     AccountRunExit.FAILED: "任务失败",
     AccountRunExit.UNSAFE_TO_SWITCH: "换号已暂停（查看日志）",
+    AccountRunExit.DESKTOP_UNAVAILABLE: "等待桌面可用",
 }
 
 
@@ -585,6 +590,9 @@ class AppState(QObject):
         self._rotation_slots: tuple[int, ...] = ()
         self._rotation_next_run_at: float | None = None
         self._rotation_wake_at: float | None = None
+        self._native_idle_loop = False
+        self._native_wake_timer: NativeWakeTimer | None = None
+        self._native_wake_warning = False
         self._rotation_nav_retries: dict[int, int] = {}
         self._stop_requested = False
         self._shell_launching = False
@@ -1035,7 +1043,9 @@ class AppState(QObject):
         ):
             from agent.native_launcher import native_profile_dir
             bound = (native_profile_dir(slot, PROJECT_ROOT) / "profile.json").is_file()
-            if self.qq_account_count > 1 or bound:
+            if self.qq_account_count > 1 or bound or (
+                task_name.endswith("LoopEntry") and self.gui_settings.get("native_sleep_between_visits") is True
+            ):
                 is_profit = task_name in ("BlackSiteProfitLoopEntry", "BlackSiteProfitCraftEntry")
                 entry = "BlackSiteProfitCraftEntry" if is_profit else "BlackSiteAutoCraftEntry"
                 self.start_qq_rotation(entry, loop=task_name.endswith("LoopEntry"), only_slot=slot)
@@ -1072,6 +1082,7 @@ class AppState(QObject):
         self._batch_results = {}
         if loop:
             self._rotation_schedule = RotationSchedule(self.qq_account_count, only_slot=only_slot)
+            self._native_idle_loop = self.native_accounts and self.gui_settings.get("native_sleep_between_visits") is True
         else:
             tasks.extend(self._rotation_task(slot) for slot in self._rotation_slots)
         self._set_rotation_summary("正在循环轮换收菜…" if loop else "正在轮换收菜…")
@@ -1116,19 +1127,80 @@ class AppState(QObject):
             return
         slot, due_at = upcoming
         if due_at <= now:
+            if self._native_idle_loop and not self._desktop_available_for_visit(slot, now):
+                return
+            self._cancel_native_wake()
             self._rotation_wake_at = None
             self._set_rotation_summary(self._rotation_results_text() or "正在循环轮换收菜…")
             self._start_runner(self._rotation_task(slot))
             return
 
-        self._rotation_wake_at = due_at
         wake_time = datetime.fromtimestamp(due_at).strftime("%m-%d %H:%M:%S")
+        if self._native_idle_loop:
+            self._wait_for_desktop(slot, due_at, f"下次收菜 {wake_time}", wake=True)
+            return
+        self._rotation_wake_at = due_at
         label = f"等待账号 {slot} · {wake_time}"
         if self._current_task_label != label:
             self._current_task_label = label
             summary = self._rotation_results_text()
             self._set_rotation_summary(f"下次收菜：账号 {slot}，{wake_time}\n{summary}")
             self.log_received.emit(f"[GUI] 循环轮换等待中，预计 {wake_time} 再次处理账号 {slot}")
+            self.task_state_changed.emit(True, label)
+
+    def _desktop_available_for_visit(self, slot: int, now: float) -> bool:
+        from agent import native_power
+        from agent.native_client import game_process_running
+
+        if not native_power.desktop_ready():
+            self._wait_for_desktop(slot, now + 3, "等待 Windows 会话解锁或恢复连接")
+            return False
+        idle = native_power.idle_seconds()
+        if idle is None:
+            self._wait_for_desktop(slot, now + 10, "等待 Windows 提供桌面空闲状态")
+            return False
+        if idle < native_power.DESKTOP_IDLE_SECONDS:
+            retry_at = now + max(1, native_power.DESKTOP_IDLE_SECONDS - idle)
+            self._wait_for_desktop(slot, retry_at, "等待键鼠空闲 5 分钟", wake=True)
+            return False
+        if native_power.display_in_use():
+            self._wait_for_desktop(slot, now + 10, "等待全屏、演示或显示占用结束")
+            return False
+        try:
+            if game_process_running():
+                self._wait_for_desktop(slot, now + 15, "等待已打开的本地游戏退出")
+                return False
+        except OSError:
+            self._wait_for_desktop(slot, now + 15, "等待 Windows 提供游戏进程状态")
+            return False
+        return True
+
+    def _cancel_native_wake(self) -> None:
+        if self._native_wake_timer is not None:
+            self._native_wake_timer.close()
+            self._native_wake_timer = None
+
+    def _wait_for_desktop(self, slot: int, retry_at: float, reason: str, *, wake: bool = False) -> None:
+        if not wake or retry_at != self._rotation_wake_at:
+            self._cancel_native_wake()
+            if wake:
+                from agent.native_power import NativeWakeTimer
+                try:
+                    self._native_wake_timer = NativeWakeTimer(retry_at)
+                    self._native_wake_warning = False
+                except OSError as exc:
+                    if not self._native_wake_warning:
+                        self.log_received.emit(f"[GUI] Windows 无法设置唤醒定时器：{exc}")
+                        self.toast_requested.emit("warning", "定时唤醒不可用", "电脑保持运行或下次手动唤醒后会继续收菜")
+                    self._native_wake_warning = True
+        self._rotation_wake_at = retry_at
+        label = f"账号 {slot} · {reason}"
+        if wake:
+            label += " · 已请求定时唤醒" if self._native_wake_timer is not None else " · 等待电脑自行唤醒"
+        if label != self._current_task_label:
+            self._current_task_label = label
+            self._set_rotation_summary("\n".join(filter(None, (label, self._rotation_results_text()))))
+            self.log_received.emit(f"[GUI] {label}")
             self.task_state_changed.emit(True, label)
 
     def _start_runner(self, task: RunnerTask) -> None:
@@ -1166,6 +1238,8 @@ class AppState(QObject):
                 args.append("--finish-and-close")
                 if self._rotation_schedule is not None:
                     args.extend(["--rotation-loop-step", str(self._rotation_nav_retries.get(task.slot, 0))])
+                    if self._native_idle_loop:
+                        args.append("--native-sleep-between-visits")
                     peer_due = self._rotation_schedule.next_other_due(task.slot)
                     if peer_due is not None:
                         args.extend(["--rotation-peer-due-at", str(peer_due)])
@@ -1299,6 +1373,11 @@ class AppState(QObject):
                 except ValueError:
                     pass
             schedule = self._rotation_schedule
+            if result == AccountRunExit.DESKTOP_UNAVAILABLE:
+                if self._native_idle_loop:
+                    self._wait_for_desktop(task.slot, time.time() + 3, "桌面状态已改变，等待重新检查")
+                    return
+                result = AccountRunExit.UNSAFE_TO_SWITCH
             if (schedule is not None and self._rotation_next_run_at is None
                     and result in (AccountRunExit.FINISHED, AccountRunExit.PARTIAL)):
                 self.log_received.emit(f"[GUI] 账号 {task.slot} 已退出游戏，但未收到下一次唤醒时间")
@@ -1335,6 +1414,9 @@ class AppState(QObject):
         )
 
     def _finish_tasks(self, *, stopped: bool = False, interrupted: bool = False) -> None:
+        self._cancel_native_wake()
+        self._native_idle_loop = False
+        self._native_wake_warning = False
         self._pending_tasks.clear()
         self._after_tasks = None
         self._rotation_schedule = None

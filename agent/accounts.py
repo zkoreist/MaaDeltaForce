@@ -23,6 +23,7 @@ class AccountRunExit(IntEnum):
     PARTIAL = 22
     NEEDS_SECURITY_VERIFICATION = 23
     FAILED = 24
+    DESKTOP_UNAVAILABLE = 25
 
 
 class RotationSchedule:
@@ -51,6 +52,9 @@ class RotationSchedule:
         if result == AccountRunExit.UNSAFE_TO_SWITCH:
             self._due.clear()
             return False
+        if result == AccountRunExit.DESKTOP_UNAVAILABLE:
+            # The runner did not begin its visit. Keep both the deadline and retry budget.
+            return slot in self._due
         # Reinsert at the back so another account with the same deadline runs first.
         if self._due.pop(slot, None) is None:
             return False

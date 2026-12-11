@@ -113,6 +113,32 @@ class NativeLauncherTests(unittest.TestCase):
         launch.assert_called_once_with(self.exe)
         click.assert_not_called()
 
+    def test_shared_launcher_does_not_raise_window_over_a_user_who_resumed_work(self):
+        self.enterContext(patch.object(native, "_matching_windows", return_value=[11]))
+        self.enterContext(patch.object(native, "_active_window", return_value=False))
+        self.enterContext(patch.object(native, "_ensure_input_allowed"))
+        self.enterContext(patch.object(native, "_physical_pixels", nullcontext))
+        self.enterContext(patch.object(native, "_window_exe", return_value=self.root / "editor.exe"))
+        self.enterContext(patch("win32gui.GetForegroundWindow", return_value=22))
+        self.enterContext(patch("win32gui.GetClassName", return_value="Editor"))
+        self.enterContext(patch("agent.native_power.desktop_ready", return_value=True))
+        self.enterContext(patch("agent.native_power.idle_seconds", return_value=1))
+        focus = self.enterContext(patch("win32gui.SetForegroundWindow"))
+        click = self.enterContext(patch("win32api.mouse_event"))
+        with self.assertRaisesRegex(RuntimeError, "其他应用已在前台"):
+            native.launch_native_profile(self.profile, lambda: None, shared_desktop=True)
+        focus.assert_not_called()
+        click.assert_not_called()
+
+    def test_shared_launcher_stops_early_if_session_locks_during_replay(self):
+        self.enterContext(patch.object(native, "_matching_windows", return_value=[11]))
+        self.enterContext(patch.object(native, "_physical_pixels", nullcontext))
+        self.enterContext(patch("agent.native_power.desktop_ready", side_effect=[True, False]))
+        click = self.enterContext(patch.object(native, "_click_if_matches"))
+        with self.assertRaisesRegex(RuntimeError, "桌面已锁定"):
+            native.launch_native_profile(self.profile, lambda: None, shared_desktop=True)
+        click.assert_not_called()
+
     def test_higher_integrity_window_is_rejected_before_moving_mouse(self) -> None:
         self.enterContext(patch.object(native, "_matching_windows", return_value=[42]))
         self.enterContext(patch.object(native, "_active_window", return_value=True))

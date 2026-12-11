@@ -37,6 +37,14 @@ class RotationScheduleTests(unittest.TestCase):
         self.assertFalse(schedule.record_result(1, AccountRunExit.UNSAFE_TO_SWITCH, 100))
         self.assertIsNone(schedule.next_account())
 
+    def test_unstarted_visit_keeps_its_place_without_spending_retries(self) -> None:
+        schedule = RotationSchedule(2)
+        for _ in range(MAX_REBIND_RETRIES + 1):
+            self.assertTrue(schedule.record_result(1, AccountRunExit.DESKTOP_UNAVAILABLE, 100))
+        self.assertEqual(schedule.next_account(), (1, 0))
+        self.assertTrue(schedule.record_result(1, AccountRunExit.FINISHED, 100, 300))
+        self.assertEqual(schedule.next_account(), (2, 0))
+
     def test_retry_budget_is_per_account_and_resets_on_success(self) -> None:
         schedule = RotationSchedule(2)
         for i in range(MAX_REBIND_RETRIES):
