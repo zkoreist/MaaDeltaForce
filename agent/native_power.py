@@ -166,18 +166,29 @@ def idle_seconds() -> float | None:
         return None
 
 
-def display_in_use() -> bool:
-    """Check system display requests and the shell's full-screen/presentation state."""
-    flags = wintypes.ULONG()
-    # SystemExecutionState (16) aggregates the active execution requests.
-    if _query_power(16, None, 0, ctypes.byref(flags), ctypes.sizeof(flags)) != 0 or flags.value & _ES_DISPLAY_REQUIRED:
-        return True
+def _shell_busy() -> bool:
     state = ctypes.c_int()
     if _query_notification(ctypes.byref(state)) != 0:
         return True
     # NOT_PRESENT (e.g. blank display), ACCEPTS_NOTIFICATIONS, QUIET_TIME.
     # The independent session/desktop check handles a locked or disconnected user.
     return state.value not in (1, 5, 6)
+
+
+def display_in_use() -> bool:
+    """Check system display requests and the shell's full-screen/presentation state."""
+    flags = wintypes.ULONG()
+    # SystemExecutionState (16) aggregates the active execution requests.
+    return (_query_power(16, None, 0, ctypes.byref(flags), ctypes.sizeof(flags)) != 0
+            or bool(flags.value & _ES_DISPLAY_REQUIRED) or _shell_busy())
+
+
+def can_borrow_foreground() -> bool:
+    """The already-running game can itself hold a display power request."""
+    if not desktop_ready():
+        return False
+    idle = idle_seconds()
+    return idle is not None and idle >= DESKTOP_IDLE_SECONDS and not _shell_busy()
 
 
 def visit_can_start() -> bool:

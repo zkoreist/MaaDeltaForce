@@ -168,11 +168,71 @@ class RotationLoopTests(unittest.TestCase):
         with patch("agent.native_launcher.load_native_profile"):
             self.state.start_maa_task(self.ENTRY, "收菜")
         self.assertIn("--native-background", self.start.call_args.args[1])
+        self.assertNotIn("--native-foreground-entry", self.start.call_args.args[1])
         self.assertNotIn("--native-sleep-between-visits", self.start.call_args.args[1])
         self.finish(ready_in=None)
         self.state.save_gui_settings({"controller": "cloud"})
         self.state.start_qq_rotation(self.ENTRY, loop=True)
         self.assertNotIn("--native-background", self.start.call_args.args[1])
+
+    def test_foreground_entry_option_reaches_every_slot_in_single_pass(self) -> None:
+        self.state.save_gui_settings({"controller": "native", "native_background": True, "native_foreground_entry": True})
+        self.state.set_qq_account_count(5)
+        with patch("agent.native_launcher.validate_native_profiles"):
+            self.state.start_qq_rotation(self.ENTRY)
+        for slot in range(1, 6):
+            args = self.start.call_args.args[1]
+            self.assertEqual(args[args.index("--account-slot") + 1], str(slot))
+            self.assertIn("--native-background", args)
+            self.assertIn("--native-foreground-entry", args)
+            self.assertNotIn("--rotation-loop-step", args)
+            self.finish(ready_in=None)
+        self.assertFalse(self.state.is_running)
+
+    def test_stop_releases_foreground_before_finishing_native_batch(self) -> None:
+        self.state.save_gui_settings({"controller": "native", "native_background": True, "native_foreground_entry": True})
+        with patch("agent.native_launcher.validate_native_profiles"):
+            self.state.start_qq_rotation(self.ENTRY)
+        self.assertTrue(self.state.foreground_entry_running)
+        with (patch.object(QProcess, "write") as write, patch.object(QProcess, "closeWriteChannel") as close,
+              patch.object(QProcess, "terminate") as terminate, patch.object(gui.QTimer, "singleShot") as later):
+            self.state.stop_maa_task()
+        write.assert_called_once_with(b"STOP\n")
+        close.assert_called_once()
+        terminate.assert_not_called()
+        self.assertGreaterEqual(later.call_args.args[0], 10000)
+        self.finish(AccountRunExit.UNSAFE_TO_SWITCH, ready_in=None)
+        self.assertEqual(self.launched_slots(), [1])
+        self.assertFalse(self.state.foreground_entry_running)
+
+    def test_current_slot_loop_forwards_foreground_entry_each_visit(self) -> None:
+        self.enable_idle_rotation()
+        self.state.save_gui_settings({
+            "native_background": True, "native_foreground_entry": True, "native_sleep_between_visits": False,
+        })
+        self.state.select_qq_account(2)
+        with patch("agent.native_launcher.load_native_profile"):
+            self.state.start_maa_task("BlackSiteCraftLoopEntry", "当前账号无人值守循环")
+        self.finish(ready_in=60)
+        self.tick_after(60)
+        self.assertEqual(self.launched_slots(), [2, 2])
+        for call in self.start.call_args_list:
+            args = call.args[1]
+            self.assertIn("--native-foreground-entry", args)
+            self.assertIn("--native-background", args)
+            self.assertIn("--rotation-loop-step", args)
+
+    def test_saved_foreground_entry_preference_only_applies_to_native_background(self) -> None:
+        self.assertFalse(self.state.gui_settings["native_foreground_entry"])
+        self.state.save_gui_settings({"controller": "native", "native_background": False, "native_foreground_entry": True})
+        with patch("agent.native_launcher.validate_native_profiles"):
+            self.state.start_qq_rotation(self.ENTRY)
+        self.assertNotIn("--native-foreground-entry", self.start.call_args.args[1])
+        self.finish(ready_in=None)
+        self.state.save_gui_settings({"controller": "cloud", "native_background": True})
+        self.state.start_qq_rotation(self.ENTRY)
+        self.assertFalse(self.state.native_background)
+        self.assertNotIn("--native-foreground-entry", self.start.call_args.args[1])
 
     def test_probe_runs_without_a_binding_or_a_craft_task(self) -> None:
         self.state.save_gui_settings({"controller": "native"})

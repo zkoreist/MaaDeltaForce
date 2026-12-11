@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import maa_runner
 from agent import native_background_controller, native_client, native_launcher, native_power
 from agent.accounts import AccountPaths, AccountRunExit, ROTATION_PLAN_PREFIX
-from agent.actions import BlackSiteCraftOrchestrator, NativeBackgroundResponseError
+from agent.actions import BlackSiteCraftOrchestrator, NativeBackgroundResponseError, NativeSessionDisplacedError
 
 
 class NativeRunnerTests(unittest.TestCase):
@@ -173,6 +173,69 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertNotIn(ROTATION_PLAN_PREFIX, output)
         self.launch.assert_not_called()
 
+    def test_foreground_entry_waits_with_one_client_then_runs_background_craft(self):
+        from agent.native_foreground_entry import ForegroundEntryBusy
+
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_power, "can_borrow_foreground", side_effect=[False, True]),
+              patch("agent.native_foreground_entry.enter_native_craft_overview",
+                    side_effect=[ForegroundEntryBusy(), None]) as enter,
+              patch.object(native_background_controller, "NativeBackgroundController") as background):
+            status, output = self.invoke("--native-background", "--native-foreground-entry")
+        self.assertEqual(status, AccountRunExit.FINISHED, output)
+        self.launch.assert_called_once()
+        self.assertEqual(enter.call_count, 2)
+        self.assertIs(enter.call_args.args[0], self.bound)
+        background.assert_called_once_with(self.bound)
+        self.run_cycle.assert_called_once()
+
+    def test_interrupted_foreground_entry_preserves_client_and_slot(self):
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch("agent.native_foreground_entry.enter_native_craft_overview", side_effect=RuntimeError("用户切走")),
+              patch.object(native_background_controller, "NativeBackgroundController") as background):
+            status, output = self.invoke("--native-background", "--native-foreground-entry")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.bound.finish.assert_not_called()
+        background.assert_not_called()
+
+    def test_foreground_entry_requires_native_background(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke("--native-foreground-entry")
+        self.launch.assert_not_called()
+
+    def test_gui_stop_while_waiting_for_foreground_preserves_queue_and_game(self):
+        from agent.native_foreground_entry import ForegroundEntryBusy
+        stop = Mock(return_value=False)
+        def busy(*_, cancelled):
+            self.assertFalse(cancelled())
+            stop.return_value = True
+            raise ForegroundEntryBusy()
+        with (patch.object(maa_runner, "gui_stop_check", return_value=stop),
+              patch.object(native_power, "desktop_ready", return_value=True),
+              patch("agent.native_foreground_entry.enter_native_craft_overview", side_effect=busy)):
+            status, output = self.invoke("--native-background", "--native-foreground-entry")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.tasker.post_task.assert_not_called()
+        self.bound.finish.assert_not_called()
+
+    def test_gui_stop_during_background_task_stops_maa_and_preserves_game(self):
+        stop = Mock(return_value=False)
+        def pending(*_):
+            stop.return_value = True
+            return Mock()
+        self.tasker.post_task.side_effect = pending
+        with (patch.object(maa_runner, "gui_stop_check", return_value=stop),
+              patch.object(native_power, "desktop_ready", return_value=True),
+              patch("agent.native_foreground_entry.enter_native_craft_overview"),
+              patch.object(native_background_controller, "NativeBackgroundController")):
+            status, output = self.invoke("--native-background", "--native-foreground-entry")
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+        self.tasker.post_stop.assert_called_once()
+        self.bound.finish.assert_not_called()
+
     def test_unsupported_game_size_stops_before_craft_or_close(self):
         self.bound.fit_background_window.side_effect = RuntimeError("游戏未保持 16:9")
         with (patch.object(native_power, "desktop_ready", return_value=True),
@@ -218,6 +281,26 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
         self.assertNotIn(ROTATION_PLAN_PREFIX, output)
         self.assertIn("未响应", output)
+        self.bound.finish.assert_not_called()
+
+    def test_displaced_account_pauses_all_native_modes_without_closing_game_or_rescheduling(self):
+        self.run_cycle.side_effect = NativeSessionDisplacedError("强制下线")
+        with (patch.object(native_power, "desktop_ready", return_value=True),
+              patch.object(native_background_controller, "NativeBackgroundController")):
+            for args in ((), ("--native-background",)):
+                with self.subTest(args=args):
+                    status, output = self.invoke(*args)
+                    self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
+                    self.assertIn("强制下线", output)
+                    self.assertNotIn(ROTATION_PLAN_PREFIX, output)
+                    self.bound.finish.assert_not_called()
+
+    def test_displacement_first_seen_at_shutdown_preserves_game(self):
+        self.bound.exited.return_value = False
+        self.bound.check_session_before_exit.side_effect = RuntimeError("强制下线")
+        status, output = self.invoke()
+        self.assertEqual(status, AccountRunExit.UNSAFE_TO_SWITCH, output)
+        self.assertNotIn(ROTATION_PLAN_PREFIX, output)
         self.bound.finish.assert_not_called()
 
     def test_background_flag_only_valid_for_managed_native_visits(self):

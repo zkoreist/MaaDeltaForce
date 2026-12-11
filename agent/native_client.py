@@ -253,6 +253,16 @@ class NativeClient:
                 raise RuntimeError("等待游戏退出时桌面已锁定或窗口已更换，轮换暂停")
         return self.exited(0)
 
+    def check_session_before_exit(self, tasker) -> None:
+        self.check_window()
+        job = tasker.post_task("NativeCheckBeforeExit").wait()
+        detail = job.get() if job.succeeded else None
+        nodes = detail.nodes if detail else []
+        if nodes and nodes[-1].name == "NativeSessionDisplaced":
+            raise RuntimeError("游戏提示账号在其他设备登录并被强制下线，已保留游戏窗口并暂停轮换")
+        if not nodes or nodes[-1].name != "NativeWaitForGame":
+            raise RuntimeError("未完成退出前的游戏会话检查，已保留游戏窗口并暂停轮换")
+
     def finish(self, tasker, *, shared_desktop: bool = False, background: bool = False) -> None:
         guard = None
         if background:

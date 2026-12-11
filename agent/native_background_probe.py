@@ -10,6 +10,7 @@ import numpy as np
 import pywintypes
 import win32api
 import win32ts
+from maa.controller import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum, Win32Controller
 from maa.define import LoggingLevelEnum
 from maa.pipeline import JOCR
 from maa.resource import Resource
@@ -91,7 +92,7 @@ def _check_navigation(read_page, controller, read_only):
     return "后台已识别制造总览，观察到返回键切换页面，并在点击导航标签后重新识别到制造总览。"
 
 
-def probe_native_background(*, read_only: bool = False) -> str:
+def probe_native_background(*, read_only: bool = False, mode_select: bool = False) -> str:
     """Run in a dedicated process because MaaFramework log options are global."""
     with exclusive_native_rotation(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
         Toolkit.init_option(scratch, {"logging": False})
@@ -102,13 +103,18 @@ def probe_native_background(*, read_only: bool = False) -> str:
         Tasker.set_save_on_error(False)
         hwnd = game_window()
         if not hwnd:
-            raise RuntimeError("请先打开本地游戏，进入特勤处制造总览，再将其他程序切到前台。")
+            page = "烽火地带模式选择页" if mode_select else "特勤处制造总览"
+            raise RuntimeError(f"请先打开本地游戏，进入{page}，再将其他程序切到前台。")
         game = NativeClient(hwnd)
         try:
             if win32ts.ProcessIdToSessionId(game.pid) != win32ts.ProcessIdToSessionId(win32api.GetCurrentProcessId()):
                 raise RuntimeError("本地游戏与诊断程序必须在同一个 Windows 会话中。")
             game.require_background()
-            controller = NativeBackgroundController(game)
+            if mode_select:
+                controller = Win32Controller(hwnd, MaaWin32ScreencapMethodEnum.PrintWindow,
+                                             MaaWin32InputMethodEnum.PostMessage, MaaWin32InputMethodEnum.PostMessage)
+            else:
+                controller = NativeBackgroundController(game)
             if not controller.set_screenshot_target_short_side(720) or not controller.post_connection().wait().succeeded:
                 game.require_background()
                 raise RuntimeError("无法连接本地后台窗口。")
@@ -118,6 +124,9 @@ def probe_native_background(*, read_only: bool = False) -> str:
             tasker = Tasker()
             if not tasker.bind(resource, controller):
                 raise RuntimeError("绑定后台识别器失败。")
+            if mode_select:
+                from agent.native_mode_probe import check_mode_select
+                return check_mode_select(game, resource, tasker, controller, read_only)
             regions = {}
             for label, name in _LABELS + _READY_HINTS:
                 node = resource.get_node_object(name)
@@ -152,10 +161,11 @@ def probe_native_background(*, read_only: bool = False) -> str:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="从其他程序前台验证已打开的本地游戏窗口。")
-    parser.add_argument("--read-only", action="store_true", help="仅验证后台截图和制造总览识别")
+    parser.add_argument("--read-only", action="store_true", help="仅验证后台截图和当前页面识别")
+    parser.add_argument("--mode-select", action="store_true", help="在烽火地带模式选择页检测普通 Maa PostMessage，观察到确认页或备战页即结束")
     args = parser.parse_args(argv)
     try:
-        print(probe_native_background(read_only=args.read_only))
+        print(probe_native_background(read_only=args.read_only, mode_select=args.mode_select))
     except (RuntimeError, OSError, pywintypes.error) as exc:
         print(f"本地后台诊断未通过。{exc}")
         return 1

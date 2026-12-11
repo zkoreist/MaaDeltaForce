@@ -26,6 +26,7 @@ from yaml import YAMLError
 from agent.accounts import (
     AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS, ROTATION_PLAN_PREFIX, RotationSchedule,
 )
+from agent.runner_stop import GUI_STOP_PIPE, STOP_COMMAND
 from agent.craft_service import (
     DEPARTMENTS,
     DEPARTMENT_LABELS,
@@ -117,6 +118,7 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "native_account_slot": DEFAULT_ACCOUNT_SLOT,
     "native_sleep_between_visits": False,
     "native_background": False,
+    "native_foreground_entry": False,
 }
 
 ACCOUNT_RUN_LABELS = {
@@ -1061,6 +1063,11 @@ class AppState(QObject):
     def can_stop_task(self) -> bool:
         return (self._runner_proc is not None or self.rotation_running) and not self._stop_requested
 
+    @property
+    def foreground_entry_running(self) -> bool:
+        return (self._runner_proc is not None
+                and self._runner_proc.processEnvironment().value(GUI_STOP_PIPE) == "1")
+
     def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
         if self.is_running:
             self.toast_requested.emit("warning", "任务正在运行", f"当前正在执行：{self._current_task_label}，请先停止")
@@ -1279,6 +1286,8 @@ class AppState(QObject):
                 args.append("--finish-and-close")
                 if self._background_rotation:
                     args.append("--native-background")
+                    if self.gui_settings.get("native_foreground_entry") is True:
+                        args.append("--native-foreground-entry")
                 if self._rotation_schedule is not None:
                     args.extend(["--rotation-loop-step", str(self._rotation_nav_retries.get(task.slot, 0))])
                     if self._native_idle_loop:
@@ -1294,6 +1303,10 @@ class AppState(QObject):
         qenv.insert("PYTHONUTF8", "1")
         qenv.insert("PYTHONIOENCODING", "utf-8")
         qenv.insert("PYTHONUNBUFFERED", "1")
+        if "--native-foreground-entry" in args:
+            qenv.insert(GUI_STOP_PIPE, "1")
+        else:
+            qenv.remove(GUI_STOP_PIPE)
         proc.setProcessEnvironment(qenv)
 
         proc.readyReadStandardOutput.connect(self._on_proc_output)
@@ -1320,6 +1333,12 @@ class AppState(QObject):
         self._pending_tasks.clear()
         self.task_state_changed.emit(True, "正在停止任务")
         self.log_received.emit("[GUI] 正在停止当前任务...")
+        if self.foreground_entry_running:
+            proc.write(STOP_COMMAND)
+            proc.closeWriteChannel()
+            # Give OCR and the foreground owner's finally block time to yield.
+            QTimer.singleShot(15000, lambda: self._force_kill_if_still_running(proc))
+            return
         proc.terminate()
         QTimer.singleShot(2500, lambda: self._force_kill_if_still_running(proc))
 

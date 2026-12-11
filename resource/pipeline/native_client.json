@@ -4,6 +4,25 @@
         "threshold": 0.82,
         "action": "DoNothing"
     },
+    "NativeSessionDisplaced": {
+        "recognition": "And",
+        "all_of": ["NativeSessionDisplacedExitLabel", "NativeSessionDisplacedReason"],
+        "action": "DoNothing",
+        "pre_delay": 0,
+        "post_delay": 0
+    },
+    "NativeSessionDisplacedReason": {
+        "recognition": "OCR",
+        "expected": "其[他它]设备(?:上)?登[录陆].{0,18}强制下线",
+        "roi": [390, 275, 500, 88],
+        "action": "DoNothing"
+    },
+    "NativeSessionDisplacedExitLabel": {
+        "recognition": "OCR",
+        "expected": "^退出游戏$",
+        "roi": [545, 406, 190, 81],
+        "action": "DoNothing"
+    },
     "NativeConfirmClientExit": {
         "recognition": "And",
         "all_of": ["NativeClientExitQuestion", "NativeClientExitButton"],
@@ -12,6 +31,13 @@
         "timeout": 4000,
         "rate_limit": 300,
         "post_delay": 0
+    },
+    "NativeCheckBeforeExit": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "pre_delay": 0,
+        "post_delay": 0,
+        "next": ["NativeSessionDisplaced", "NativeWaitForGame"]
     },
     "NativeClientExitQuestion": {
         "recognition": "OCR",
@@ -31,6 +57,7 @@
         "pre_delay": 0,
         "post_delay": 0,
         "next": [
+            "NativeSessionDisplaced",
             "ModeSelectConfirmEnterHazard",
             "ModeSelectEnterHazard",
             "ModeSelectFocusHazardCard",
@@ -49,6 +76,7 @@
         "action": "DoNothing",
         "timeout": 180000,
         "next": [
+            "NativeSessionDisplaced",
             "BlackSiteCraftPageReady",
             "[JumpBack]PopupDismissEscMenu",
             "[JumpBack]PopupDismissObservationNotice",

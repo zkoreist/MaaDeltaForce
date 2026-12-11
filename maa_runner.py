@@ -31,6 +31,7 @@ from agent.accounts import (
     AccountPaths, AccountRunExit, DEFAULT_ACCOUNT_SLOT, MAX_ACCOUNT_SLOTS, MAX_REBIND_RETRIES,
     REBIND_RETRY_DELAY, ROTATION_PLAN_PREFIX,
 )
+from agent.runner_stop import gui_stop_check
 from agent.actions import NATIVE_ENTRY_OVERRIDE, ROTATION_LOGIN_OVERRIDE, BlackSiteCraftOrchestrator, BlackSiteFetchProfitsAction
 from cdp_controller import CdpCloudController
 from launch_cloud_shell import cloud_shell_window_title
@@ -427,6 +428,8 @@ def main() -> int:
                         help="本地空闲收菜：每轮完成后退出游戏，将下次到期时间交给桌面调度器")
     parser.add_argument("--native-background", action="store_true",
                         help="本地后台收菜：在已解锁桌面使用游戏窗口后台截图与定向输入")
+    parser.add_argument("--native-foreground-entry", action="store_true",
+                        help="本地后台轮换时，允许在桌面空闲时临时使用前台进入制造总览")
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
     parser.add_argument(
         "--task",
@@ -458,6 +461,8 @@ def main() -> int:
     native_rotation = args.env == "prod" and args.controller == "native" and args.finish_and_close
     if args.native_background and not native_rotation:
         parser.error("--native-background 仅用于 prod native 的 --finish-and-close")
+    if args.native_foreground_entry and not args.native_background:
+        parser.error("--native-foreground-entry 需要 --native-background")
     if args.native_sleep_between_visits and not (native_rotation and args.rotation_loop_step is not None):
         parser.error("--native-sleep-between-visits 仅用于 prod native 的 --finish-and-close 和 --rotation-loop-step")
     if (args.account_slot != DEFAULT_ACCOUNT_SLOT or strict) and not (prod_cloud or native_rotation):
@@ -486,6 +491,23 @@ def _run_task(args: argparse.Namespace) -> int:
 def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> int:
     account = AccountPaths(args.account_slot)
     strict = args.finish_and_close or args.close_existing_shell
+    gui_stop = gui_stop_check() if args.native_foreground_entry else None
+    signalled = False
+
+    def should_stop() -> bool:
+        return signalled or (gui_stop is not None and gui_stop())
+
+    def _on_stop_signal(_signum: int, _frame: Any) -> None:
+        nonlocal signalled
+        signalled = True
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _on_stop_signal)
+            except (OSError, ValueError):
+                pass
 
     log_dir = PROJECT_ROOT / "debug" / args.env
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -555,7 +577,13 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 from agent.native_focus import LaunchFocus
 
                 launch_focus = LaunchFocus()
-                hwnd = launch_native_profile(profile, game_window, background=True, focus=launch_focus)
+                def checked_game_window():
+                    if should_stop():
+                        raise RuntimeError("已请求停止本轮启动")
+                    return game_window()
+
+                hwnd = launch_native_profile(profile, checked_game_window if args.native_foreground_entry else game_window,
+                                             background=True, focus=launch_focus)
             else:
                 hwnd = launch_native_profile(profile, game_window, shared_desktop=True)
         else:
@@ -574,19 +602,31 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         if visit_guard:
             orchestrator.before_native_input = visit_guard
 
-    stop_requested = False
+    if args.native_foreground_entry:
+        from agent.native_foreground_entry import ForegroundEntryBusy, enter_native_craft_overview
+        from agent.native_power import can_borrow_foreground
 
-    def _on_stop_signal(_signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    for sig_name in ("SIGINT", "SIGTERM"):
-        sig_obj = getattr(signal, sig_name, None)
-        if sig_obj is not None:
+        waiting_for_entry = False
+        attempted_background = set()
+        while not should_stop():
             try:
-                signal.signal(sig_obj, _on_stop_signal)
-            except Exception:
-                pass
+                enter_native_craft_overview(native_client, resource, cancelled=should_stop,
+                                            attempted_background=attempted_background)
+                break
+            except ForegroundEntryBusy:
+                if not waiting_for_entry:
+                    print("[Runner] 需要前台进场，等待当前桌面空闲。游戏和账号槽位已保留。", flush=True)
+                    waiting_for_entry = True
+                # A load screen or the user may take the game to the overview
+                # before the desktop is idle. Recheck it periodically without input.
+                check_page_at = time.monotonic() + 30
+                while not should_stop():
+                    time.sleep(2)
+                    native_client.check_window()
+                    if can_borrow_foreground() or (time.monotonic() >= check_page_at and desktop_ready()):
+                        break
+        if should_stop():
+            return AccountRunExit.UNSAFE_TO_SWITCH
 
     def _connect_and_bind(tasker_obj: Tasker, *, max_attempts: int = 1) -> tuple[Any, int]:
         last_exc: Exception | None = None
@@ -605,14 +645,14 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 return ctrl_obj, hwnd
             except Exception as exc:
                 last_exc = exc
-                if attempt >= max_attempts or stop_requested:
+                if attempt >= max_attempts or should_stop():
                     raise
                 print(
                     f"[Runner][{args.env.upper()}] ⚠️ 重连外壳失败（第 {attempt}/{max_attempts} 次）: {exc}，5 秒后重试..."
                 )
                 close_cloud_shell_windows(args.env, account_slot=account.slot)
                 for _ in range(5):
-                    if stop_requested:
+                    if should_stop():
                         raise
                     time.sleep(1)
         raise last_exc or RuntimeError("控制器连接失败")
@@ -678,7 +718,7 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
     cycle_idx = 0
     consecutive_rebinds = 0
 
-    while not stop_requested:
+    while not should_stop():
         pipeline_override = _build_override(cycle_idx)
         orchestrator.last_sleep_request = None
         if native_client is not None:
@@ -692,7 +732,7 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
         print(f"[Runner][{args.env.upper()}] 开始执行任务: {args.task} (override={pipeline_override})")
         job = tasker.post_task(args.task, pipeline_override)
         if strict:
-            while not stop_requested:
+            while not should_stop():
                 status = job.status
                 if status.done:
                     break
@@ -705,13 +745,17 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                 if not status.pending and not status.running:
                     raise RuntimeError("MaaFramework 未成功提交任务")
                 time.sleep(0.2)
-            if stop_requested:
+            if should_stop():
                 tasker.post_stop().wait()
                 return AccountRunExit.UNSAFE_TO_SWITCH
             if native_client is not None:
+                if orchestrator.last_cycle_status == AccountRunExit.UNSAFE_TO_SWITCH:
+                    return AccountRunExit.UNSAFE_TO_SWITCH
+                if not native_client.exited(0):
+                    native_client.check_session_before_exit(tasker)
+                if should_stop():
+                    return AccountRunExit.UNSAFE_TO_SWITCH
                 if args.native_background:
-                    if orchestrator.last_cycle_status == AccountRunExit.UNSAFE_TO_SWITCH:
-                        return AccountRunExit.UNSAFE_TO_SWITCH
                     native_client.require_background()
                     native_client.finish(tasker, background=True)
                 elif args.native_sleep_between_visits:
@@ -758,12 +802,12 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
                     f"（预计 {wake_at.strftime('%H:%M:%S')} 提前 {lead_sec}s 自动唤醒外壳并收菜）"
                 )
             for _ in range(sleep_sec):
-                if stop_requested:
+                if should_stop():
                     print("[Runner] 休眠期间收到停止信号，退出循环")
                     return 0
                 time.sleep(1)
 
-            if stop_requested:
+            if should_stop():
                 return 0
             print(f"[Runner][{args.env.upper()}] 休眠结束，正在自动唤醒云游戏外壳并重连...")
             controller, hwnd = _connect_and_bind(tasker, max_attempts=3)
@@ -793,7 +837,7 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
             # 先尝试清理可能残留的无响应旧外壳，再重新拉起干净实例
             close_cloud_shell_windows(args.env, account_slot=account.slot)
             for _ in range(REBIND_RETRY_DELAY):
-                if stop_requested:
+                if should_stop():
                     return 0
                 time.sleep(1)
             controller, hwnd = _connect_and_bind(tasker, max_attempts=2)

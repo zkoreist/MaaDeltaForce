@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from maa.custom_action import CustomAction
@@ -104,6 +105,22 @@ class NativeAccountActionTests(unittest.TestCase):
         self.ctx.run_task.assert_not_called()
         self.action._run_one_cycle.assert_not_called()
 
+    def test_displaced_session_seen_at_startup_or_after_identity_stops_all_actions(self):
+        del self.action._grab_image
+        self.ctx.run_recognition.side_effect = lambda name, image: SimpleNamespace(hit=True)
+        self.action._read_native_uid = Mock(return_value=self.action.native_uid)
+        for during_craft in (False, True):
+            with self.subTest(during_craft=during_craft):
+                if during_craft:
+                    self.action._verify_native_identity = Mock()
+                    self.action._run_one_cycle.side_effect = lambda ctx, *_: self.action._grab_image(ctx)
+                self.assertFalse(self.step().success)
+                self.assertEqual(self.action.last_cycle_status, AccountRunExit.UNSAFE_TO_SWITCH)
+                self.assertIsNone(self.action.last_sleep_request)
+                self.ctx.run_task.assert_not_called()
+                self.ctx.run_action.assert_not_called()
+                self.action._read_native_uid.assert_not_called()
+
 
 class NativeAccountImageTests(unittest.TestCase):
     @classmethod
@@ -152,6 +169,21 @@ class NativeAccountImageTests(unittest.TestCase):
                 job = tasker.post_task("NativeConfirmClientExit", {"NativeConfirmClientExit": {"timeout": 700}}).wait()
                 self.assertEqual(job.succeeded, expected)
                 self.assertEqual(controller.touch_down.call_count, int(expected))
+
+    def test_displaced_session_requires_reason_and_exit_button_and_takes_no_action(self):
+        reason = (430, 309, "账号已经在其它设备登录，此设备账号被强制下线", 18)
+        button = (607, 432, "退出游戏", 21)
+        for name, lines, expected in (("displaced", [reason, button], True),
+                                      ("reason_only", [reason], False), ("exit_only", [button], False)):
+            with self.subTest(name=name):
+                frame = fixtures._make_synthetic_frame(self.root / (name + ".png"), lines)
+                tasker, _, controller = fixtures.NativeMaaTests().make_tasker(frame)
+                detail = tasker.post_task("NativeCheckBeforeExit").get(wait=True)
+                self.assertEqual(detail.nodes[-1].name, "NativeSessionDisplaced" if expected else "NativeWaitForGame")
+                if expected:
+                    for entry in ("NativeIdentityEntryStep", "NativeEnterBlackSite"):
+                        self.assertEqual(tasker.post_task(entry).get(wait=True).nodes[-1].name, "NativeSessionDisplaced")
+                controller.touch_down.assert_not_called()
 
     def test_local_recovery_never_clicks_start_game_on_cloud_like_page(self):
         frame = fixtures._make_synthetic_frame(self.root / "cloud.png", [(470, 300, "立即启动", 26)])

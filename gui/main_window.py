@@ -81,6 +81,7 @@ class MainWindow(MSFluentWindow):
         super().__init__()
         self.state = AppState(self)
         self._force_quit = False
+        self._quit_waiting = False
 
         # 使用稳定的自定义 Fluent 深/浅背景色，避免 Win10/Win11 浅色系统下 Mica 透白导致深色白字不可见
         self.setMicaEffectEnabled(False)
@@ -310,6 +311,8 @@ class MainWindow(MSFluentWindow):
         dlg.exec()
 
     def _apply_update_and_quit(self, apply_mode: str, payload_path: str) -> None:
+        if self._wait_for_foreground_release(lambda: self._apply_update_and_quit(apply_mode, payload_path)):
+            return
         try:
             self._force_quit = True
             if self.state.is_running:
@@ -395,7 +398,25 @@ class MainWindow(MSFluentWindow):
             2500,
         )
 
+    def _wait_for_foreground_release(self, action) -> bool:
+        if not self.state.foreground_entry_running:
+            return False
+        if not self._quit_waiting:
+            self._quit_waiting = True
+
+            def finished(running, _label):
+                if not running:
+                    self.state.task_state_changed.disconnect(finished)
+                    self._quit_waiting = False
+                    QTimer.singleShot(0, action)
+
+            self.state.task_state_changed.connect(finished)
+            self.state.stop_maa_task()
+        return True
+
     def _quit_app(self) -> None:
+        if self._wait_for_foreground_release(self._quit_app):
+            return
         self._force_quit = True
         if self.state.is_running:
             self.state.stop_maa_task()
@@ -403,6 +424,9 @@ class MainWindow(MSFluentWindow):
         QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._quit_waiting:
+            event.ignore()
+            return
         if self._force_quit:
             if self.state.is_running:
                 self.state.stop_maa_task()
@@ -429,6 +453,9 @@ class MainWindow(MSFluentWindow):
             self._minimize_to_tray()
             return
 
+        if self._wait_for_foreground_release(self._quit_app):
+            event.ignore()
+            return
         if self.state.is_running:
             self.state.stop_maa_task()
         self.tray_icon.hide()

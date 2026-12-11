@@ -63,6 +63,10 @@ class NativeIdentityError(RuntimeError):
     """本地客户端未能确认预期游戏身份。"""
 
 
+class NativeSessionDisplacedError(RuntimeError):
+    """游戏明确提示当前账号的会话已被另一台设备替代。"""
+
+
 class NativeBackgroundResponseError(RuntimeError):
     """目标游戏未显示后台操作的预期结果。"""
 
@@ -176,6 +180,10 @@ class BlackSiteCraftOrchestrator(CustomAction):
         img = context.tasker.controller.post_screencap().wait().get()
         if img is None:
             raise RuntimeError("MaaFramework 截图失败（返回 None）")
+        if self.native_uid is not None:
+            displaced = context.run_recognition("NativeSessionDisplaced", img)
+            if displaced and displaced.hit:
+                raise NativeSessionDisplacedError("游戏提示账号在其他设备登录并被强制下线")
         return img
 
     def _click(self, context: Context, x: int, y: int, post_delay_ms: int = 250) -> None:
@@ -1199,6 +1207,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 time.sleep(1)
             remaining -= step
             if remaining > 0 and interval > 0 and not context.tasker.stopping:
+                if self.native_uid is not None:
+                    self._grab_image(context)
                 try:
                     self._hover(context, spot[0], spot[1])
                 except Exception as exc:
@@ -1315,6 +1325,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         "nav_retries": min(2, self._consecutive_nav_retries),
                     }
                     break
+        except NativeSessionDisplacedError as exc:
+            print(f"[MaaCraft] {exc}，已保留游戏窗口并暂停账号轮换")
+            self.last_cycle_status = AccountRunExit.UNSAFE_TO_SWITCH
         except NativeBackgroundResponseError as exc:
             print(f"[MaaCraft] {exc}，暂停后台轮换")
             self.last_cycle_status = AccountRunExit.UNSAFE_TO_SWITCH

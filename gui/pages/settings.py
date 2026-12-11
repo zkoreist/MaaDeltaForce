@@ -108,6 +108,16 @@ class SettingsPage(ScrollArea):
         grp_auto.addSettingCard(self.native_background_card)
         self._cards.append(self.native_background_card)
 
+        self.native_entry_card = SettingsRowCard(
+            "空闲时借用前台进入特勤处",
+            "桌面空闲时，临时使用前台键鼠进入特勤处制造总览，随后交还前台，继续尝试后台收菜。", container,
+        )
+        self.sw_native_entry = SwitchButton(self.native_entry_card)
+        self.sw_native_entry.setAccessibleName("空闲时借用前台进入特勤处")
+        self.native_entry_card.add_control(self.sw_native_entry)
+        grp_auto.addSettingCard(self.native_entry_card)
+        self._cards.append(self.native_entry_card)
+
         self.native_sleep_card = SettingsRowCard(
             "空闲收菜 · 定时唤醒",
             "桌面解锁、键鼠空闲 5 分钟后才收菜，演示或保持亮屏时顺延。每号收完即退，下次到点请求唤醒。",
@@ -298,6 +308,7 @@ class SettingsPage(ScrollArea):
         self.sw_draw.checkedChanged.connect(self._on_draw_changed)
         self.sw_native_sleep.checkedChanged.connect(self._on_native_sleep_changed)
         self.sw_native_background.checkedChanged.connect(self._on_native_background_changed)
+        self.sw_native_entry.checkedChanged.connect(self._on_native_entry_changed)
         self.btn_probe.clicked.connect(self.state.start_native_background_probe)
         self.btn_power_settings.clicked.connect(self._open_power_settings)
 
@@ -334,6 +345,7 @@ class SettingsPage(ScrollArea):
         self.spin_cdp.setEnabled(not running)
         self.sw_native_sleep.setEnabled(not self.state.rotation_running)
         self.sw_native_background.setEnabled(not running)
+        self.sw_native_entry.setEnabled(not running)
         self.btn_probe.setEnabled(not running)
         if running and self.state.rotation_running:
             self._flush_pending_account_settings()
@@ -363,6 +375,11 @@ class SettingsPage(ScrollArea):
         self.sw_native_background.setChecked(gs.get("native_background") is True)
         self.sw_native_background.blockSignals(False)
         self.sw_native_background.setEnabled(not self.state.is_running)
+        self.native_entry_card.setVisible(self.state.native_background)
+        self.sw_native_entry.blockSignals(True)
+        self.sw_native_entry.setChecked(gs.get("native_foreground_entry") is True)
+        self.sw_native_entry.blockSignals(False)
+        self.sw_native_entry.setEnabled(not self.state.is_running)
         self.btn_probe.setEnabled(not self.state.is_running)
         self.native_sleep_card.title_lbl.setText("定时唤醒" if self.state.native_background else "空闲收菜 · 定时唤醒")
         self.native_sleep_card.desc_lbl.setText(
@@ -386,6 +403,11 @@ class SettingsPage(ScrollArea):
             return
         self.state.save_gui_settings({"native_sleep_between_visits": checked})
         self._mark_saved()
+
+    def _on_native_entry_changed(self, checked: bool) -> None:
+        if not self._loading and self.state.native_background and not self.state.is_running:
+            self.state.save_gui_settings({"native_foreground_entry": checked})
+            self._mark_saved()
 
     def _open_power_settings(self) -> None:
         if not QDesktopServices.openUrl(QUrl("ms-settings:powersleep")):
