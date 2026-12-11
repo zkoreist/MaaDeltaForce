@@ -75,6 +75,281 @@ class LaunchFocusTests(unittest.TestCase):
         self.assertEqual(poll.call_count, 1)
         self.assertEqual(self.current, 10)
 
+    def test_initial_qq_login_can_release_foreground_before_verified_library_activates(self):
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        focus.check_target(10, launcher=True)
+        for _ in range(3):
+            focus.before_transition(10)
+        self.current = 0
+        with patch.object(native_focus.time, "sleep", side_effect=lambda _: setattr(self, "current", 20)) as poll:
+            focus.check_target(20, launcher=True)
+        poll.assert_called_once_with(0.05)
+        focus.before_transition(20)
+        self.restore.assert_not_called()
+
+    def test_pending_null_foreground_requires_untouched_live_target_and_unlocked_session(self):
+        for reason, message in (("input", "用户输入"), ("lock", "锁定"), ("target", "目标窗口已变化"),
+                                ("not_pending", "无法确认")):
+            with self.subTest(reason=reason):
+                self.input_tick.return_value = 100
+                self.ready.return_value = True
+                self.owners[20] = (2, 2)
+                self.current = 10
+                focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                focus.check_target(10, launcher=True)
+                if reason != "not_pending":
+                    focus.before_transition(10)
+                self.current = 0
+                def settle(_):
+                    if reason == "target":
+                        self.owners[20] = (9, 9)
+                        self.current = 20
+                    elif reason == "input":
+                        self.input_tick.return_value += 1
+                    elif reason == "lock":
+                        self.ready.return_value = False
+                with patch.object(native_focus.time, "sleep", side_effect=settle) as poll:
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        focus.check_target(20, launcher=True)
+                self.assertLessEqual(poll.call_count, 10)
+                if reason == "not_pending":
+                    poll.assert_not_called()
+        self.restore.assert_not_called()
+
+    def test_explicit_verify_can_activate_one_matched_launcher_on_empty_idle_desktop(self):
+        self.current = 0
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        self.restore.side_effect = lambda hwnd: setattr(self, "current", hwnd)
+        with patch.object(native_focus.time, "sleep"):
+            focus.check_target(20, launcher=True)
+        self.restore.assert_called_once_with(20)
+        focus.before_transition(20)
+        self.current = 30
+        focus.check_target(30)
+        self.restore.assert_called_once_with(20)
+
+    def test_initially_empty_foreground_may_settle_on_verified_launcher_before_first_guard(self):
+        self.current = 0
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        self.current = 20
+        focus.check_target(20, launcher=True)
+        focus.before_transition(20)
+        self.restore.assert_not_called()
+
+    def test_explicit_verify_activates_library_when_initial_foreground_is_a_stable_hidden_helper(self):
+        with patch.object(native_focus.win32gui, "IsWindowVisible", side_effect=lambda h: h != 10):
+            focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+            self.restore.side_effect = lambda hwnd: setattr(self, "current", hwnd)
+            with patch.object(native_focus.time, "sleep") as poll:
+                focus.check_target(20, launcher=True)
+            self.assertGreaterEqual(len(poll.call_args_list), 10)
+            self.restore.assert_called_once_with(20)
+            focus.before_transition(20)
+            self.current = 30
+            focus.check_target(30, launcher=True)
+            self.restore.assert_called_once_with(20)
+
+    def test_initial_hidden_helper_never_authorizes_takeover_after_desktop_or_identity_changes(self):
+        for reason in ("visible", "switched", "hidden_to_null", "reused", "input", "locked"):
+            with self.subTest(reason=reason):
+                self.current = 10
+                self.owners[10] = (1, 1)
+                self.input_tick.return_value = 100
+                self.ready.return_value = True
+                visible = {20, 30, 40}
+                with patch.object(native_focus.win32gui, "IsWindowVisible", side_effect=visible.__contains__):
+                    focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                    def during_idle(_):
+                        if reason == "visible":
+                            visible.add(10)
+                        elif reason == "switched":
+                            self.current = 30
+                        elif reason == "hidden_to_null":
+                            self.current = 0
+                        elif reason == "reused":
+                            self.owners[10] = (9, 9)
+                        elif reason == "input":
+                            self.input_tick.return_value += 1
+                        else:
+                            self.ready.return_value = False
+                    with patch.object(native_focus.time, "sleep", side_effect=during_idle):
+                        with self.assertRaises(RuntimeError):
+                            focus.check_target(20, launcher=True)
+                self.restore.assert_not_called()
+
+    def test_hidden_office_fails_if_previously_visible_or_if_not_explicitly_verifying(self):
+        for explicit, visible_initially in ((False, False), (True, True)):
+            with self.subTest(explicit=explicit, visible_initially=visible_initially):
+                self.current = 10
+                visible = {20}
+                if visible_initially:
+                    visible.add(10)
+                with patch.object(native_focus.win32gui, "IsWindowVisible", side_effect=visible.__contains__):
+                    focus = native_focus.LaunchFocus(allow_idle_launcher=explicit)
+                    focus.check_target(20, launcher=True)
+                    focus.before_transition(20)
+                    visible.discard(10)
+                    self.current = 20
+                    with self.assertRaisesRegex(RuntimeError, "办公窗口不可用"):
+                        focus.check_target(20, launcher=True)
+                self.restore.assert_not_called()
+
+    def test_verified_switch_keeps_handoff_if_library_focus_flickers_before_or_after_qq_activation(self):
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                self.current = 10
+                focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                focus.check_target(10, launcher=True)
+                focus.before_transition(10)
+                self.input_tick.return_value += 1
+                focus.after_menu_switch(self.input_tick.return_value)
+                if when == "before":
+                    self.current = 0
+                    self.restore.side_effect = lambda hwnd: setattr(self, "current", hwnd)
+                    with patch.object(native_focus.time, "sleep"):
+                        focus.check_target(10, launcher=True)
+                    self.restore.assert_called_once_with(10)
+                else:
+                    self.current = 20
+                    focus.check_target(20, launcher=True)
+                    self.current = 10
+                    focus.check_target(20, launcher=True)
+                self.current = 20
+                focus.check_target(20, launcher=True)
+                focus.before_transition(20)
+                self.current = 30
+                focus.check_target(30, launcher=True)
+                self.restore.reset_mock()
+
+    def test_switch_handoff_cannot_resume_after_real_office_or_input_during_a_launcher_flicker(self):
+        for takeover in ("office", "input"):
+            with self.subTest(takeover=takeover):
+                self.current = 10
+                focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                focus.check_target(10, launcher=True)
+                focus.before_transition(10)
+                focus.after_menu_switch(self.input_tick.return_value)
+                self.current = 20
+                focus.check_target(20, launcher=True)
+                if takeover == "office":
+                    self.current = 40
+                    focus.check_target(20, launcher=True)
+                    self.current = 20
+                    with self.assertRaisesRegex(RuntimeError, "切到前台"):
+                        focus.check_target(20, launcher=True)
+                else:
+                    self.current = 10
+                    self.input_tick.return_value += 1
+                    with self.assertRaisesRegex(RuntimeError, "用户输入"):
+                        focus.check_target(20, launcher=True)
+        self.restore.assert_not_called()
+
+    def test_empty_pending_handoff_can_activate_new_library_only_when_no_office_preceded_it(self):
+        for has_office in (True, False):
+            with self.subTest(has_office=has_office):
+                self.current = 10
+                focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                focus.check_target(20 if has_office else 10, launcher=True)
+                focus.before_transition(20 if has_office else 10)
+                self.current = 0
+                self.restore.reset_mock()
+                self.restore.side_effect = lambda hwnd: setattr(self, "current", hwnd)
+                with patch.object(native_focus.time, "sleep"):
+                    if has_office:
+                        with self.assertRaisesRegex(RuntimeError, "无法确认"):
+                            focus.check_target(30, launcher=True)
+                        self.restore.assert_not_called()
+                    else:
+                        focus.check_target(30, launcher=True)
+                        self.restore.assert_called_once_with(30)
+
+    def test_initial_empty_verify_cannot_raise_a_hidden_minimized_or_replaced_window(self):
+        self.current = 0
+        for reason in ("hidden", "minimized", "replaced", "input", "other", "locked"):
+            with self.subTest(reason=reason):
+                self.current = 0
+                self.owners[20] = (2, 2)
+                self.input_tick.return_value = 100
+                self.ready.return_value = True
+                focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                def settle(_):
+                    if reason == "replaced":
+                        self.owners[20] = (9, 9)
+                    elif reason == "input":
+                        self.input_tick.return_value += 1
+                    elif reason == "other":
+                        self.current = 30
+                    elif reason == "locked":
+                        self.ready.return_value = False
+                with (patch.object(native_focus.win32gui, "IsWindowVisible", return_value=reason != "hidden"),
+                      patch.object(native_focus.win32gui, "IsIconic", return_value=reason == "minimized"),
+                      patch.object(native_focus.time, "sleep", side_effect=settle)):
+                    with self.assertRaises(RuntimeError):
+                        focus.check_target(20, launcher=True)
+        self.restore.assert_not_called()
+
+    def test_denied_empty_desktop_activation_is_tried_once_and_never_enabled_for_normal_runs(self):
+        self.current = 0
+        with patch.object(native_focus.time, "sleep"):
+            for focus, is_launcher in ((native_focus.LaunchFocus(), True),
+                                       (native_focus.LaunchFocus(allow_idle_launcher=True), False)):
+                with self.assertRaisesRegex(RuntimeError, "无法确认"):
+                    focus.check_target(20, launcher=is_launcher)
+                self.restore.assert_not_called()
+            focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+            with self.assertRaisesRegex(RuntimeError, "无法确认"):
+                focus.check_target(20, launcher=True)
+            self.restore.assert_called_once_with(20)
+
+    def test_verified_launcher_and_its_owned_popup_never_become_office_during_login(self):
+        for temporary in (20, 40):
+            with self.subTest(temporary=temporary):
+                self.current = 10
+                self.owners.update({20: (2, 2), 40: (4, 2)})
+                focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+                focus.check_target(10, launcher=True)
+                focus.check_target(20, launcher=True)  # Verified in the background.
+                focus.before_transition(10)
+                self.current = temporary
+                focus.check_target(30, launcher=True)  # A separate-process library can receive messages.
+                with patch.object(native_focus.win32gui, "GetAncestor", return_value=20):
+                    focus.before_transition(30)
+                del self.owners[temporary]  # QQ has now dismissed its temporary window.
+                self.current = 30
+                focus.check_target(30, launcher=True)
+        self.restore.assert_not_called()
+
+    def test_unknown_launcher_sibling_and_popup_covering_a_same_process_click_remain_blocked(self):
+        self.owners[40] = (4, 2)
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        focus.check_target(10, launcher=True)
+        focus.check_target(20, launcher=True)
+        focus.before_transition(10)
+        self.current = 40
+        with patch.object(native_focus.win32gui, "GetAncestor", return_value=40):
+            with self.assertRaisesRegex(RuntimeError, "身份未确认"):
+                focus.before_transition(30)
+        with patch.object(native_focus.win32gui, "GetAncestor", return_value=20):
+            with self.assertRaisesRegex(RuntimeError, "其他窗口"):
+                focus.before_transition(20)
+        self.input_tick.return_value += 1
+        with self.assertRaisesRegex(RuntimeError, "用户输入"):
+            focus.before_transition(30)
+        self.restore.assert_not_called()
+
+    def test_real_office_recorded_after_launcher_start_must_still_exist(self):
+        focus = native_focus.LaunchFocus(allow_idle_launcher=True)
+        focus.check_target(10, launcher=True)
+        focus.before_transition(10)
+        self.current = 40
+        focus.check_target(20, launcher=True)
+        focus.before_transition(20)
+        del self.owners[40]
+        self.current = 20
+        with self.assertRaisesRegex(RuntimeError, "办公窗口不可用"):
+            focus.check_target(20, launcher=True)
+        self.restore.assert_not_called()
+
     def test_null_foreground_wait_stops_on_lock_input_other_launcher_window_or_timeout(self):
         self.owners[40] = (4, 2)
         self.restore.side_effect = lambda _: setattr(self, "current", 0)
