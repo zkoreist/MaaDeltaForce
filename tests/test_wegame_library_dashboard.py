@@ -41,3 +41,26 @@ class LibraryDashboardTests(unittest.TestCase):
         ):
             with self.subTest(words=changed):
                 self.assertIsNone(self.read(changed))
+
+    def test_dashboard_with_partial_tab_uses_password_card_and_aligned_stats(self):
+        card = Word("每日密码", 1003, 107, 60, 16, .99)
+        caption = Word("点击查看今日密码", 1019, 132, 112, 14, .99)
+        extraction = Word("撤离率", 365, 554, 42, 14, .99)
+        defeats = Word("击败干员", 438, 555, 56, 14, .99)
+        common = [self.tile, replace(self.hazard, text="烽火地"), self.start]
+        anchors = [card, caption, extraction, defeats]
+        point, boxes = self.read(common + anchors)
+        self.assertEqual(point, self.start.point)
+        self.assertEqual(boxes[1:], (self.tile.box, *(w.box for w in anchors), self.start.box))
+        proof = _pixel_proof(self.frame, boxes)
+        for box in boxes:
+            changed = self.frame.copy()
+            ImageDraw.Draw(changed).rectangle(box, fill="gray")
+            self.assertFalse(heading_matches(changed, proof))
+        for i, word in enumerate(anchors):
+            with self.subTest(missing=word.text):
+                self.assertIsNone(self.read(common + anchors[:i] + anchors[i+1:]))
+        for i, moved in [(1, replace(caption, y=95)), (1, replace(caption, x=1120)),
+                         (2, replace(extraction, y=590)), (3, replace(defeats, text="击败"))]:
+            with self.subTest(moved=moved):
+                self.assertIsNone(self.read(common + anchors[:i] + [moved] + anchors[i+1:]))

@@ -326,6 +326,23 @@ def game_start_controls(page):
     if (hazard and warfare and hazard.x + hazard.w <= warfare.x <= hazard.x + 5*hazard.w
             and abs(hazard.point[1]-warfare.point[1]) <= min(hazard.h, warfare.h)*.45):
         return start.point, (marker, tile.box, hazard.box, warfare.box)
+
+    def in_password_card(word):
+        return width*.67 < word.point[0] < width*.97 and height*.08 < word.point[1] < height*.31
+
+    def in_stats_row(word):
+        return width*.22 < word.point[0] < width*.55 and height*.64 < word.point[1] < height*.88
+
+    title = page.one({"每日密码"}, in_password_card)
+    caption = page.one({"点击查看今日密码"}, in_password_card)
+    if not (title and caption and abs(title.x - caption.x) <= width*.035
+            and title.y + title.h <= caption.y <= title.y + 3.5*title.h):
+        return None
+    extraction = page.one({"撤离率"}, in_stats_row)
+    defeats = page.one({"击败干员"}, in_stats_row)
+    if (extraction and defeats and extraction.x + extraction.w <= defeats.x <= extraction.x + 4*extraction.w
+            and abs(extraction.point[1] - defeats.point[1]) <= min(extraction.h, defeats.h)*.6):
+        return start.point, (marker, tile.box, title.box, caption.box, extraction.box, defeats.box, start.box)
     return None
 
 
