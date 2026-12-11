@@ -110,7 +110,7 @@ class SettingsPage(ScrollArea):
 
         self.native_entry_card = SettingsRowCard(
             "空闲时借用前台进入特勤处",
-            "桌面空闲时，临时使用前台键鼠进入特勤处制造总览，随后交还前台，继续尝试后台收菜。", container,
+            "进场时先尝试后台操作。需要前台时等桌面空闲，只执行当前一步就归还窗口，游戏在后台加载。", container,
         )
         self.sw_native_entry = SwitchButton(self.native_entry_card)
         self.sw_native_entry.setAccessibleName("空闲时借用前台进入特勤处")

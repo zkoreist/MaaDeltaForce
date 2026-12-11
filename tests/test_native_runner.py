@@ -186,6 +186,10 @@ class NativeRunnerTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.assertEqual(enter.call_count, 2)
         self.assertIs(enter.call_args.args[0], self.bound)
+        before, after = enter.call_args_list
+        self.assertIs(before.kwargs["attempted_background"], after.kwargs["attempted_background"])
+        self.assertIs(before.kwargs["attempted_foreground"], after.kwargs["attempted_foreground"])
+        self.assertIsNot(after.kwargs["attempted_background"], after.kwargs["attempted_foreground"])
         background.assert_called_once_with(self.bound)
         self.run_cycle.assert_called_once()
 

@@ -608,10 +608,12 @@ def _run_task_with_resources(args: argparse.Namespace, resources: ExitStack) -> 
 
         waiting_for_entry = False
         attempted_background = set()
+        attempted_foreground = set()
         while not should_stop():
             try:
                 enter_native_craft_overview(native_client, resource, cancelled=should_stop,
-                                            attempted_background=attempted_background)
+                                            attempted_background=attempted_background,
+                                            attempted_foreground=attempted_foreground)
                 break
             except ForegroundEntryBusy:
                 if not waiting_for_entry:

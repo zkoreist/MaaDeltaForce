@@ -512,7 +512,7 @@ class DashboardPage(ScrollArea):
         if background:
             hint = "每个 QQ 首次绑定一次启动步骤。到点自动打开启动器并轮换，锁屏时等待解锁。"
             if self.state.gui_settings.get("native_foreground_entry") is True:
-                hint += " 桌面空闲时会临时使用前台键鼠进入制造总览，随后交还前台。"
+                hint += " 进场优先使用后台。借用前台时，每次只操作一步就交还窗口。"
             if self.state.gui_settings.get("native_sleep_between_visits") is True:
                 hint += " 已开启定时唤醒。"
         elif native:
