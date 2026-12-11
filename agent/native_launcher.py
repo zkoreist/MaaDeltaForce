@@ -57,6 +57,10 @@ class _GameStarting(Exception):
     """An already requested game started while checking a library fallback control."""
 
 
+class _LauncherWindowChanged(Exception):
+    """Recheck the recorded entry when a login dialog appears or a modal blocks input."""
+
+
 def native_profile_dir(slot: int, root: Path = PROJECT_ROOT) -> Path:
     account = AccountPaths(slot, root)
     return account.project_root / "config" / "accounts" / "native" / str(account.slot)
@@ -563,8 +567,21 @@ def _start_launcher(path: Path, *, background: bool = False) -> None:
         raise
 
 
-def _wegame_library_window(wegame: Path, login_step: LauncherStep) -> int | None:
-    """Wait for the login dialog to leave and the installed WeGame library to appear."""
+def _library_ready(hwnd: int) -> bool:
+    import pywintypes
+    import win32con
+    import win32gui
+
+    try:
+        return (win32gui.IsWindowVisible(hwnd) and win32gui.IsWindowEnabled(hwnd)
+                and win32gui.GetWindow(hwnd, win32con.GW_ENABLEDPOPUP) in (0, hwnd))
+    except pywintypes.error:
+        return False
+
+
+def _wegame_library_window(wegame: Path, login_step: LauncherStep,
+                           library_step: LauncherStep | None = None) -> int | None:
+    """Find the unique usable library for this installation after the login dialog leaves."""
     import pywintypes
     import win32gui
 
@@ -573,18 +590,40 @@ def _wegame_library_window(wegame: Path, login_step: LauncherStep) -> int | None
     matches = []
 
     def visit(hwnd, _):
-        if (win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) == "WeGame"
-                and win32gui.GetClassName(hwnd) == "CefTopWindow"):
-            try:
+        try:
+            if win32gui.GetWindowText(hwnd) == "WeGame" and _library_ready(hwnd):
+                cls = win32gui.GetClassName(hwnd)
                 exe = _window_exe(hwnd)
-                if _wegame_webhelper(exe) and _launcher_window(exe, wegame):
+                calibrated = library_step is not None and (exe, cls) == (library_step.exe, library_step.window_class)
+                if (cls == "CefTopWindow" or calibrated) and _wegame_webhelper(exe) and _launcher_window(exe, wegame):
                     matches.append(hwnd)
-            except (OSError, pywintypes.error):
-                pass
+        except (OSError, pywintypes.error):
+            pass  # Login, splash and library windows can disappear during enumeration.
         return True
 
     win32gui.EnumWindows(visit, None)
     return matches[0] if len(matches) == 1 else None
+
+
+def _recorded_library_window(wegame: Path, login_step: LauncherStep, step: LauncherStep) -> int | None:
+    # Nonstandard titles can hand off to the saved control only. They cannot
+    # authorize a protocol request, which needs the known main window above.
+    import pywintypes
+    import win32gui
+
+    if step.exe != wegame and not (_wegame_webhelper(step.exe) and _launcher_window(step.exe, wegame)):
+        return None
+    if _matching_windows(login_step):
+        return None
+    matches = _matching_windows(step)
+    if len(matches) != 1 or not _library_ready(matches[0]):
+        return None
+    try:
+        if _wegame_webhelper(step.exe) and win32gui.GetWindowText(matches[0]) == "WeGame":
+            return None  # A standard library is checked for ambiguity by _wegame_library_window.
+    except pywintypes.error:
+        return None
+    return matches[0]
 
 
 def _wait_for_game(game_window: Callable[[], int | None], timeout: int = GAME_START_TIMEOUT) -> int:
@@ -614,25 +653,36 @@ def _direct_or_library(profile: NativeProfile, login: int, game_window: Callable
 
     wegame = resolve_wegame_launcher(profile.launcher)
     fallback = login + 1 < len(profile.steps)
+    library_step = profile.steps[login + 1] if fallback else None
     deadline = time.monotonic() + STEP_TIMEOUT
     previous_library = None
+    previous_recorded = None
+    print("[本地启动] 已选中本槽 QQ 并点击登录，正在等待 WeGame 游戏库", flush=True)
     while time.monotonic() < deadline:
         _check_launch_ownership(game_window, requested=False)
-        library = _wegame_library_window(wegame, profile.steps[login])
+        library = _wegame_library_window(wegame, profile.steps[login], library_step)
         if library and library == previous_library:
             break
         previous_library = library
+        if not library and library_step is not None:
+            # A different library layout can replay the saved control immediately.
+            # The replay controller still checks its template and window before each click.
+            recorded = _recorded_library_window(wegame, profile.steps[login], library_step)
+            if recorded and recorded == previous_recorded:
+                print("[本地启动] 登录窗口已退出，使用已录制的游戏库入口核对按钮", flush=True)
+                return None, False
+            previous_recorded = recorded
+        else:
+            previous_recorded = None
         time.sleep(0.35)
     else:
-        if (fallback and not _matching_windows(profile.steps[login])
-                and len(_matching_windows(profile.steps[login + 1])) == 1):
-            print("[本地启动] 使用已录制的游戏库入口继续确认按钮", flush=True)
-            return None, False
         raise RuntimeError("未确认 QQ 登录完成及 WeGame 游戏库就绪，已停止直启")
     if focus is not None:
         focus.check_target(library, launcher=True)
         focus.before_transition(library)
     _check_launch_ownership(game_window, requested=False)
+    if _wegame_library_window(wegame, profile.steps[login], library_step) != library:
+        raise RuntimeError("启动前 WeGame 游戏库或登录窗口已变化，已暂停本轮")
     try:
         launch_wegame_game(wegame, background=background)
     except OSError:
@@ -693,6 +743,25 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
         raise ValueError("配置包含其他应用的窗口，请重新录制启动器")
     starts = _entry_points(profile.steps)
     direct_login = _direct_login_index(profile.steps) if profile.wegame_direct else None
+    library_step = profile.steps[0]
+    login_entry = profile.steps[starts[1]] if len(starts) == 2 else None
+    wegame_login = (login_entry is not None and login_entry.exe.name.lower() == "wegame.exe"
+                    and login_entry.window_class == "TWINCONTROL" and _wegame_webhelper(library_step.exe)
+                    and _launcher_window(library_step.exe, login_entry.exe))
+
+    def login_dialog_open():
+        import win32gui
+
+        for hwnd in _matching_windows(login_entry):
+            try:
+                if win32gui.GetWindowText(hwnd) == "WeGame":
+                    return True
+            except pywintypes.error:
+                continue
+        return False
+
+    def entry_candidates():
+        return (starts[1],) if wegame_login and login_dialog_open() else starts
 
     replay = None
     if background:
@@ -700,12 +769,26 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
         replay = BackgroundLauncherReplay(focus) if focus is not None else BackgroundLauncherReplay()
     account_selected = False
     request_sent = False
+    recorded_library_phase = False
 
     def check_before_click() -> None:
         _check_launch_ownership(checked_game_window, requested=request_sent)
+        if direct_login is not None and index > direct_login and _matching_windows(profile.steps[direct_login]):
+            raise RuntimeError("游戏库后备启动期间 WeGame 登录窗口重新出现，已暂停本轮")
+
+    def check_wegame_click(candidate: int) -> None:
+        check_before_click()
+        if candidate == 0 and login_dialog_open():
+            raise _LauncherWindowChanged  # Quick login appeared while the switch-account button was matching.
+        step = profile.steps[candidate]
+        if recorded_library_phase and _wegame_webhelper(step.exe) and _matching_windows(login_entry):
+            raise _LauncherWindowChanged  # The cached library can remain visible behind quick login.
+        matches = _matching_windows(step)
+        if len(matches) != 1 or not _library_ready(matches[0]):
+            raise _LauncherWindowChanged
 
     with _physical_pixels():
-        initial = {hwnd for i in starts for hwnd in _matching_windows(profile.steps[i])}
+        initial = {hwnd for i in entry_candidates() for hwnd in _matching_windows(profile.steps[i])}
         if not initial:
             if background:
                 if focus is not None:
@@ -723,9 +806,9 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                 win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
         index = 0
         while index < len(profile.steps):
-            candidates = starts if index == 0 else (index,)
             deadline = time.monotonic() + STEP_TIMEOUT
             while time.monotonic() < deadline:
+                candidates = entry_candidates() if index == 0 else (index,)
                 try:
                     check_before_click()
                 except _GameStarting:
@@ -733,22 +816,32 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                 clicked = None
                 for i in candidates:
                     try:
+                        check_input = check_before_click
+                        if wegame_login:
+                            check_input = partial(check_wegame_click, i)
+                            check_input()
                         if replay is not None:
                             next_step = profile.steps[i + 1] if i + 1 < len(profile.steps) else None
-                            matched = replay.click(profile.steps[i], next_step, check_before_click)
+                            matched = replay.click(profile.steps[i], next_step, check_input)
                         else:
-                            matched = click_if_matches(profile.steps[i], check_before_click)
+                            matched = click_if_matches(profile.steps[i], check_input)
                         if matched:
                             clicked = i
                             break
                     except _GameStarting:
                         return _wait_for_game(checked_game_window)
+                    except _LauncherWindowChanged:
+                        continue
                     except pywintypes.error as exc:
                         if background:
                             raise RuntimeError(f"后台启动器第 {i + 1} 步读取窗口或投递消息失败，已暂停轮换") from exc
                         continue
                 if clicked is not None:
-                    account_selected |= profile.steps[clicked].account_row
+                    step = profile.steps[clicked]
+                    account_selected |= step.account_row
+                    if (wegame_login and direct_login is None and account_selected and not step.account_row
+                            and (step.exe, step.window_class) == (login_entry.exe, login_entry.window_class)):
+                        recorded_library_phase = True
                     if clicked == direct_login:
                         if not account_selected:
                             raise RuntimeError("本轮未核对目标 QQ 的账号行，已停止直启")
@@ -759,7 +852,8 @@ def launch_native_profile(profile: NativeProfile, game_window: Callable[[], int 
                     break
                 time.sleep(0.35)
             else:
-                labels = " 或 ".join(str(i + 1) for i in candidates)
+                indices = entry_candidates() if index == 0 else (index,)
+                labels = " 或 ".join(str(i + 1) for i in indices)
                 if background:
                     raise RuntimeError(f"后台启动器第 {labels} 步未确认画面变化或按钮未匹配，已暂停轮换")
                 raise RuntimeError(f"启动器第 {labels} 步未匹配，请检查登录状态、遮挡和已校准的按钮")

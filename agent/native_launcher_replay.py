@@ -68,6 +68,8 @@ class BackgroundLauncherReplay:
         self.before: dict[int, Image.Image] | None = None
         self.last_hwnd = 0
         self.last_box = (0, 0, 0, 0)
+        self.account_selected = False
+        self.library_login: launcher.LauncherStep | None = None
 
     def _advanced(self, hwnd: int, frame: Image.Image, box: tuple[int, int, int, int]) -> bool:
         if self.before is None or hwnd not in self.before:
@@ -87,6 +89,17 @@ class BackgroundLauncherReplay:
         hwnd = windows[0]
         _guard(hwnd, step, self.focus)
         launcher._ensure_input_allowed(hwnd)
+        # A library behind the QQ dialog can look identical before and after
+        # login. Other recorded WebHelper dialogs still use visual transitions.
+        login = self.library_login
+        if login is not None and win32gui.GetWindowText(hwnd) != "WeGame":
+            login = None
+
+        def advanced(frame, box):
+            if login is not None:
+                return launcher._wegame_library_window(login.exe, login, step) == hwnd
+            return self._advanced(hwnd, frame, box)
+
         frame = capture_background_client(hwnd)
         w, h = frame.size
         sx, sy = w / step.client_size[0], h / step.client_size[1]
@@ -114,7 +127,7 @@ class BackgroundLauncherReplay:
             patch = frame.crop(box).resize(step.image.size, Image.Resampling.BILINEAR)
             if launcher._same_control(step.image, patch) or launcher._row_offsets(step.image, patch):
                 candidates.append((y, box))
-        if not any(self._advanced(hwnd, frame, box) for _, box in candidates):
+        if not any(advanced(frame, box) for _, box in candidates):
             return False
         matches = []
         for y, box in candidates:
@@ -131,14 +144,13 @@ class BackgroundLauncherReplay:
         if not matches:
             return False
         point, box = matches[0]
-        if not self._advanced(hwnd, frame, box):
-            return False
         _guard(hwnd, step, self.focus)
         target, pos = _target_at(hwnd, point)
         win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, pos)
         time.sleep(0.15)
         frame = capture_background_client(hwnd)
-        if frame.size != (w, h) or not launcher._same_control(step.image, frame.crop(box)):
+        if (frame.size != (w, h) or not launcher._same_control(step.image, frame.crop(box))
+                or not advanced(frame, box)):
             return False
         # Capture the next step's window before the click. A stale screen with
         # both buttons already visible is insufficient evidence to advance.
@@ -160,4 +172,10 @@ class BackgroundLauncherReplay:
         win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
         win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, pos)
         self.before, self.last_hwnd, self.last_box = before, hwnd, box
+        self.account_selected |= step.account_row
+        self.library_login = None
+        if (self.account_selected and not step.account_row and step.exe.name.lower() == "wegame.exe"
+                and (step.direct_after or step.window_class == "TWINCONTROL") and next_step is not None
+                and launcher._wegame_webhelper(next_step.exe) and launcher._launcher_window(next_step.exe, step.exe)):
+            self.library_login = step
         return True

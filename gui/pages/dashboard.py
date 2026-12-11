@@ -272,6 +272,9 @@ class DashboardPage(ScrollArea):
         account_row.addWidget(self.combo_account)
         self.btn_native_profile = PushButton(FluentIcon.LINK, "绑定当前本地账号", self.account_card)
         account_row.addWidget(self.btn_native_profile)
+        self.btn_native_launch = PushButton(FluentIcon.PLAY, "测试启动", self.account_card)
+        self.btn_native_launch.setToolTip("先从游戏菜单退出当前运行的三角洲。测试会从所选账号的启动器开始，打开游戏窗口后保留客户端。")
+        account_row.addWidget(self.btn_native_launch)
         account_row.addStretch(1)
         account_layout.addLayout(account_row)
         self.account_hint = CaptionLabel(
@@ -447,6 +450,7 @@ class DashboardPage(ScrollArea):
         self.btn_rotate.clicked.connect(lambda: self._on_start_rotation(loop=False))
         self.btn_rotate_loop.clicked.connect(lambda: self._on_start_rotation(loop=True))
         self.btn_native_profile.clicked.connect(self._edit_native_profile)
+        self.btn_native_launch.clicked.connect(self.state.start_native_launch_probe)
         self.btn_shell.clicked.connect(lambda: self.state.launch_cloud_shell())
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
         self.btn_exit_cloud.clicked.connect(lambda: self.state.start_maa_task("ExitCloudGameEntry", "退出云游戏"))
@@ -506,6 +510,8 @@ class DashboardPage(ScrollArea):
             if local_client else "MaaFramework + WebView2 后台云游戏自动化 · 实时联机最高时薪制造 · 满仓保护（方案 A）"
         )
         self.btn_native_profile.setVisible(native)
+        self.btn_native_launch.setVisible(native)
+        self.btn_native_launch.setEnabled(not self.state.is_running)
         self.btn_shell.setVisible(not local_client)
         self.btn_exit_cloud.setVisible(not local_client)
         hint = "首次使用时，逐个选择账号，点击「启动云游戏外壳」并扫码登录。"
@@ -629,10 +635,10 @@ class DashboardPage(ScrollArea):
         self.state.start_maa_task(task, "仅识别状态 (Dry-Run)", dry_run=True)
 
     def _edit_native_profile(self) -> None:
-        from gui.native_profiles import NativeProfileDialog
+        from gui.native_profiles import edit_native_profile
 
         slot = self.state.account_slot
-        if NativeProfileDialog(slot, self).exec() == QDialog.DialogCode.Accepted:
+        if edit_native_profile(slot, self) == QDialog.DialogCode.Accepted:
             self.state.toast_requested.emit("success", "绑定已保存", f"已保存账号 {slot} 的本地绑定")
 
     def _on_task_state_changed(self, running: bool, label: str) -> None:
@@ -649,6 +655,7 @@ class DashboardPage(ScrollArea):
         self.combo_account.setEnabled(not running)
         self.spin_account_count.setEnabled(not running)
         self.btn_native_profile.setEnabled(not running)
+        self.btn_native_launch.setEnabled(not running)
         rotation_available = not running and self.state.qq_slots_supported and (self.state.native_accounts or self.state.qq_account_count > 1)
         self.btn_rotate.setEnabled(rotation_available)
         self.btn_rotate_loop.setEnabled(rotation_available)

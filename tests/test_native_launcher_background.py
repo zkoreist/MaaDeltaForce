@@ -69,6 +69,63 @@ class BackgroundLauncherTests(unittest.TestCase):
         self.assertFalse(self.replay.click(self.step, None, lambda: None))
         self.post.assert_not_called()
 
+    def replay_wegame_login(self, *, select_account=True):
+        exe = Path("wegame.exe").resolve()
+        account = replace(self.step, exe=exe, window_class="AccountPicker", account_row=True,
+                          image=self.crop(self.point, launcher.ACCOUNT_ROW_SIZE))
+        login = replace(self.step, exe=exe, window_class="TWINCONTROL")
+        self.draw_button((150, 160), "Delta Force")
+        library = replace(self.step, exe=exe.parent / "qbblinktrial" / "browser.exe", window_class="CefTopWindow",
+                          point=(150, 160), image=self.crop((150, 160), launcher.PATCH_SIZE))
+        selecting = select_account
+
+        def windows(step):
+            if step is account:
+                return [10]
+            if step is login:
+                return [] if selecting else [11]
+            return [22]  # library visible behind the QQ login dialog throughout
+
+        self.windows.side_effect = windows
+        self.enterContext(patch("win32gui.GetWindowText", return_value="WeGame"))
+        if select_account:
+            self.assertTrue(self.replay.click(account, login, lambda: None))
+            selecting = False
+        self.assertTrue(self.replay.click(login, library, lambda: None))
+        self.post.reset_mock()
+        return login, library
+
+    def test_preexisting_library_becomes_ready_after_verified_qq_login(self):
+        login, library = self.replay_wegame_login()
+        with patch.object(launcher, "_wegame_library_window", return_value=22) as ready:
+            self.assertTrue(self.replay.click(library, None, lambda: None))
+        self.assertGreaterEqual(ready.call_count, 2)
+        ready.assert_called_with(login.exe, login, library)
+        self.assertEqual(sum(c.args[1] == win32con.WM_LBUTTONDOWN for c in self.post.call_args_list), 1)
+
+    def test_login_dialog_reappearing_before_click_keeps_library_untouched(self):
+        _, library = self.replay_wegame_login()
+        with patch.object(launcher, "_wegame_library_window", side_effect=[22, None]):
+            self.assertFalse(self.replay.click(library, None, lambda: None))
+        self.assertTrue(all(c.args[1] == win32con.WM_MOUSEMOVE for c in self.post.call_args_list))
+
+    def test_login_handoff_requires_this_visits_account_selection(self):
+        _, library = self.replay_wegame_login(select_account=False)
+        with patch.object(launcher, "_wegame_library_window", return_value=22) as ready:
+            self.assertFalse(self.replay.click(library, None, lambda: None))
+            ready.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_recorded_intermediate_wegame_dialog_uses_visual_change(self):
+        _, step = self.replay_wegame_login()
+        ImageDraw.Draw(self.frame).rectangle((100, 135, 200, 185), fill="#242424")
+        self.draw_button(step.point, "Continue")
+        step = replace(step, image=self.crop(step.point, launcher.PATCH_SIZE))
+        with (patch("win32gui.GetWindowText", return_value="Continue"),
+              patch.object(launcher, "_wegame_library_window") as ready):
+            self.assertTrue(self.replay.click(step, None, lambda: None))
+            ready.assert_not_called()
+
     def test_duplicate_account_text_does_not_click(self):
         row = replace(self.step, account_row=True, image=self.crop(self.point, launcher.ACCOUNT_ROW_SIZE))
         self.draw_button((self.point[0], 150), "Change Account")

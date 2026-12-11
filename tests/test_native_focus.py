@@ -51,6 +51,42 @@ class LaunchFocusTests(unittest.TestCase):
             self.focus.check_target(30)
         self.assertEqual(self.restore.call_count, 2)
 
+    def test_null_foreground_during_restore_can_settle_on_office_without_another_request(self):
+        self.focus.before_transition()
+        self.current = 20
+        self.restore.side_effect = lambda _: setattr(self, "current", 0)
+        with patch.object(native_focus.time, "sleep", side_effect=lambda _: setattr(self, "current", 10)) as poll:
+            self.focus.check_target(20, launcher=True)
+        self.restore.assert_called_once_with(10)
+        self.assertEqual(poll.call_count, 1)
+        self.assertEqual(self.current, 10)
+
+    def test_null_foreground_wait_stops_on_lock_input_other_launcher_window_or_timeout(self):
+        self.owners[40] = (4, 2)
+        self.restore.side_effect = lambda _: setattr(self, "current", 0)
+        for reason, expected in (("lock", "锁定"), ("input", "用户输入"),
+                                 ("popup", "焦点交还结果"), ("timeout", "焦点交还结果")):
+            with self.subTest(reason=reason):
+                self.current = 10
+                self.ready.return_value = True
+                self.input_tick.return_value = 100
+                self.restore.reset_mock()
+                self.focus.before_transition()
+                self.current = 20
+                def during_handoff(_):
+                    if reason == "lock":
+                        self.ready.return_value = False
+                    elif reason == "input":
+                        self.input_tick.return_value = 101
+                        self.current = 10
+                    elif reason == "popup":
+                        self.current = 40
+                with patch.object(native_focus.time, "sleep", side_effect=during_handoff) as poll:
+                    with self.assertRaisesRegex(RuntimeError, expected):
+                        self.focus.check_target(20, launcher=True)
+                self.restore.assert_called_once_with(10)
+                self.assertLessEqual(sum(c.args[0] for c in poll.call_args_list), 0.51)
+
     def test_user_taking_over_or_switching_to_another_app_is_never_overridden(self):
         self.focus.before_transition(20)
         self.current = 40

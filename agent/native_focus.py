@@ -61,6 +61,20 @@ class LaunchFocus:
         if self._last_input is None or win32api.GetLastInputInfo() != self._last_input:
             raise RuntimeError("启动器或游戏切到前台时检测到用户输入，已暂停本轮")
 
+    def _foreground_after_restore(self):
+        # Windows may briefly report a null HWND while transferring activation
+        # to another input queue. Observe only; never request focus again.
+        hwnd = win32gui.GetForegroundWindow()
+        for _ in range(10):
+            if hwnd:
+                break
+            time.sleep(0.05)
+            if not desktop_ready():
+                raise RuntimeError("Windows 会话已锁定或断开")
+            self._check_input()
+            hwnd = win32gui.GetForegroundWindow()
+        return _window_identity(hwnd)
+
     def check_target(self, hwnd: int, *, launcher: bool = False) -> None:
         """The caller must already have verified this HWND belongs to the bound target."""
         with self._lock:
@@ -99,7 +113,7 @@ class LaunchFocus:
                 win32gui.SetForegroundWindow(previous[0])
             except pywintypes.error:
                 pass  # Windows may legitimately refuse a focus request.
-            actual = _window_identity(win32gui.GetForegroundWindow())
+            actual = self._foreground_after_restore()
             if actual == current:
                 # Give an active typist time to resume before permitting any
                 # targeted action with the game still in front of their work.
@@ -110,7 +124,7 @@ class LaunchFocus:
                     time.sleep(2.0 - idle)
                     if not desktop_ready():
                         raise RuntimeError("Windows 会话已锁定或断开")
-                    actual = _window_identity(win32gui.GetForegroundWindow())
+                    actual = self._foreground_after_restore()
                     if not actual or (actual != current and actual[2] == target[2]):
                         raise RuntimeError("等待焦点交还时目标窗口已变化，已暂停本轮")
                     if actual != current:

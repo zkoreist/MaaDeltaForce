@@ -14,9 +14,27 @@ from qfluentwidgets import (
     RoundMenu, ScrollArea, SimpleCardWidget, StrongBodyLabel, SubtitleLabel, TransparentToolButton, qconfig,
 )
 
-from agent.native_launcher import MAX_STEPS, LauncherStep, capture_launcher_step, load_native_profile, save_native_profile
+from agent.native_launcher import (
+    MAX_STEPS, LauncherStep, capture_launcher_step, load_native_profile, native_profile_dir, save_native_profile,
+)
 from agent.wegame_entry import discover_game_launchers, resolve_wegame_launcher
 from gui.theme import surface_palette
+
+
+def edit_native_profile(slot: int, parent: QWidget) -> int:
+    if not (native_profile_dir(slot) / "profile.json").exists():
+        try:
+            wegame = resolve_wegame_launcher()
+        except (ValueError, OSError):
+            pass
+        else:
+            from gui.wegame_binding import WeGameBindingDialog
+
+            guide = WeGameBindingDialog(slot, wegame, parent)
+            result = guide.exec()
+            if not guide.manual_requested:
+                return result
+    return NativeProfileDialog(slot, parent).exec()
 
 
 def _installed_wegame() -> str:

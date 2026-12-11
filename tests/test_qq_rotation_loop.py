@@ -242,6 +242,40 @@ class RotationLoopTests(unittest.TestCase):
         self.state.start_native_background_probe()
         self.start.assert_called_once()
 
+    def test_native_launch_probe_tests_only_the_selected_slot(self) -> None:
+        self.state.start_native_launch_probe()
+        self.start.assert_not_called()
+        self.state.save_gui_settings({"controller": "native", "native_background": True})
+        self.state.set_qq_account_count(3)
+        self.state.select_qq_account(3)
+        self.state.start_native_launch_probe()
+        self.start.assert_not_called()
+        self.assertIn("账号 3 · 请先点「绑定当前本地账号」", self.state.rotation_summary)
+        from agent.native_launcher import native_profile_dir
+
+        profile_dir = native_profile_dir(3, self.root)
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "profile.json").write_text("{}", encoding="utf-8")
+        self.state.start_native_launch_probe()
+        self.state.start_native_launch_probe()
+        self.start.assert_called_once()
+        self.assertEqual(self.start.call_args.args[1][3:], ["-m", "agent.native_launch_probe",
+                                                            "--account-slot", "3", "--background"])
+        self.assertFalse(self.state.rotation_running)
+        self.assertTrue(self.state.foreground_entry_running)
+        self.finish(ready_in=None)
+        self.assertEqual(self.state.rotation_summary, "账号 3 · 游戏窗口已打开")
+        self.state.save_gui_settings({"native_background": False})
+        self.state.start_native_launch_probe()
+        self.assertNotIn("--background", self.start.call_args.args[1])
+        self.output.return_value = "[启动测试] 账号 3 启动失败：当前窗口需要管理员权限\n".encode()
+        self.finish(AccountRunExit.FAILED, ready_in=None)
+        self.assertEqual(self.state.rotation_summary, "账号 3 · 启动失败。当前窗口需要管理员权限")
+        self.output.return_value = b""
+        self.state.start_native_launch_probe()
+        self.finish(AccountRunExit.FAILED, ready_in=None)
+        self.assertNotIn("管理员权限", self.state.rotation_summary)
+
     def test_unsupported_wake_still_runs_after_manual_resume(self) -> None:
         _, _, _, timer = self.enable_idle_rotation()
         timer.side_effect = OSError("wake timers unavailable")

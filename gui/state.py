@@ -606,6 +606,7 @@ class AppState(QObject):
 
         self._runner_proc: QProcess | None = None
         self._runner_task: RunnerTask | None = None
+        self._launch_probe_error = ""
         self._pending_tasks: deque[RunnerTask] = deque()
         self._after_tasks: Callable[[], None] | None = None
         self._batch_results: dict[int, AccountRunExit] | None = None
@@ -1103,6 +1104,21 @@ class AppState(QObject):
         if self.native_accounts and not self.is_running:
             self._start_tasks([RunnerTask(self.account_slot, "NativeBackgroundProbe", "检测后台画面与页面切换")])
 
+    def start_native_launch_probe(self) -> None:
+        if not self.native_accounts or self.is_running:
+            return
+        from agent.native_launcher import native_profile_dir
+
+        slot = self.account_slot
+        if not (native_profile_dir(slot, PROJECT_ROOT) / "profile.json").is_file():
+            hint = "请先点「绑定当前本地账号」，保存登录和启动步骤。"
+            self._set_rotation_summary(f"账号 {slot} · {hint}")
+            self.toast_requested.emit("info", f"账号 {slot} 尚未绑定", hint)
+            return
+        self._launch_probe_error = ""
+        self._set_rotation_summary(f"账号 {slot} · 正在测试启动")
+        self._start_tasks([RunnerTask(slot, "NativeLaunchProbe", f"账号 {slot} · 测试启动")])
+
     def start_qq_rotation(self, task_name: str, *, loop: bool = False, only_slot: int | None = None) -> None:
         if self.is_running or not self.qq_slots_supported or (not self.native_accounts and self.qq_account_count < 2):
             return
@@ -1254,6 +1270,10 @@ class AppState(QObject):
         args = ["-X", "utf8", "-u", str(PROJECT_ROOT / "maa_runner.py"), "--account-slot", str(task.slot)]
         if task.name == "NativeBackgroundProbe":
             args = ["-X", "utf8", "-u", "-m", "agent.native_background_probe"]
+        elif task.name == "NativeLaunchProbe":
+            args = ["-X", "utf8", "-u", "-m", "agent.native_launch_probe", "--account-slot", str(task.slot)]
+            if self.native_background:
+                args.append("--background")
         elif task.close_shell:
             args.append("--close-existing-shell")
         else:
@@ -1303,7 +1323,7 @@ class AppState(QObject):
         qenv.insert("PYTHONUTF8", "1")
         qenv.insert("PYTHONIOENCODING", "utf-8")
         qenv.insert("PYTHONUNBUFFERED", "1")
-        if "--native-foreground-entry" in args:
+        if "--native-foreground-entry" in args or task.name == "NativeLaunchProbe":
             qenv.insert(GUI_STOP_PIPE, "1")
         else:
             qenv.remove(GUI_STOP_PIPE)
@@ -1358,6 +1378,10 @@ class AppState(QObject):
 
     def _handle_runner_log(self, line: str) -> None:
         task = self._runner_task
+        if task and task.name == "NativeLaunchProbe":
+            prefix = f"[启动测试] 账号 {task.slot} 启动失败："
+            if line.startswith(prefix):
+                self._launch_probe_error = line[len(prefix):].strip()
         if self._rotation_schedule is not None and task and task.rotation and line.startswith(ROTATION_PLAN_PREFIX):
             try:
                 plan = json.loads(line[len(ROTATION_PLAN_PREFIX):])
@@ -1422,7 +1446,16 @@ class AppState(QObject):
 
     def _handle_task_result(self, task: RunnerTask, exit_code: int, *, crashed: bool) -> None:
         if self._stop_requested:
+            if task.name == "NativeLaunchProbe":
+                self._set_rotation_summary(f"账号 {task.slot} · 已停止启动测试")
             self._finish_tasks(stopped=True)
+            return
+        if task.name == "NativeLaunchProbe":
+            success = not crashed and exit_code == 0
+            result = "游戏窗口已打开" if success else f"启动失败。{self._launch_probe_error or '测试进程意外退出，请查看运行日志。'}"
+            self._set_rotation_summary(f"账号 {task.slot} · {result}")
+            self._finish_tasks()
+            self.toast_requested.emit("success" if success else "warning", task.label, result)
             return
         if task.close_shell and not crashed and exit_code == AccountRunExit.FINISHED:
             self._advance_tasks()
