@@ -96,6 +96,21 @@ class BackgroundLauncherTests(unittest.TestCase):
         fallback.assert_called_once_with(avatar, switch, 11)
         focus.after_menu_switch.assert_called_once_with(123)
 
+    def test_matching_background_switch_marks_the_same_handoff_without_a_foreground_input_tick(self):
+        self.draw_button((150, 160), "Switch user")
+        switch = replace(self.step, point=(150, 160), image=self.crop((150, 160), launcher.PATCH_SIZE))
+        avatar = replace(self.step, wegame_avatar=True)
+        next_step = replace(self.step, login_entry=True)
+        self.enterContext(patch.object(launcher, "_replay_avatar", return_value=self.point))
+        focus = Mock()
+        replay = background.BackgroundLauncherReplay(focus, menu_fallback=Mock())
+        self.assertTrue(replay.click(avatar, switch, lambda: None))
+        self.assertFalse(replay.click(switch, next_step, lambda: None))
+        focus.after_menu_switch.assert_not_called()
+        ImageDraw.Draw(self.frame).rectangle((100, 40, 200, 80), fill="#343477")
+        self.assertTrue(replay.click(switch, next_step, lambda: None))
+        focus.after_menu_switch.assert_called_once_with()
+
     def replay_wegame_login(self, *, select_account=True):
         exe = Path("wegame.exe").resolve()
         account = replace(self.step, exe=exe, window_class="AccountPicker", account_row=True,

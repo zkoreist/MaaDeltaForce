@@ -287,6 +287,9 @@ class BackgroundLauncherReplay:
             raise RuntimeError("后台启动器操作结束前已出现游戏窗口")
         win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, pos)
         win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, pos)
+        if (self.focus and self.avatar_menu is not None and self.avatar_menu.switch is step
+                and self.avatar_menu.hwnd == hwnd and self.avatar_menu.owner == win32process.GetWindowThreadProcessId(hwnd)):
+            self.focus.after_menu_switch()
         self.before, self.last_hwnd, self.last_box = before, hwnd, box
         self.avatar_menu = None
         if (self.menu_fallback is not None and step.wegame_avatar and next_step is not None and not next_step.login_entry

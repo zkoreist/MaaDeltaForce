@@ -65,6 +65,83 @@ class LaunchFocusTests(unittest.TestCase):
             self.focus.check_target(30)
         self.assertEqual(self.restore.call_count, 2)
 
+    def _return_login_to_office(self, focus, *, switched=True, launcher=True):
+        self.current = 10
+        self.restore.side_effect = lambda hwnd: setattr(self, "current", hwnd)
+        focus.check_target(30, launcher=True)
+        focus.before_transition(30)
+        if switched:
+            focus.after_menu_switch(self.input_tick.return_value)
+        self.current = 20
+        focus.check_target(20, launcher=launcher)
+        self.assertEqual(self.current, 10)
+
+    def test_confirmed_qq_menu_switch_may_return_one_rebound_to_the_same_office(self):
+        self.enterContext(patch.object(native_focus.win32gui, "GetClassName", return_value="TWINCONTROL"))
+        self.enterContext(patch.object(native_focus.win32gui, "GetWindowText", return_value="WeGame"))
+        self.enterContext(patch.object(native_focus.win32gui, "IsWindowVisible", side_effect=lambda h: h != 40))
+        self._return_login_to_office(self.focus)
+        self.focus.check_target(20, launcher=True)
+        self.current = 40  # Windows briefly activates an invisible helper between A and B.
+        self.focus.check_target(20, launcher=True)
+        self.current = 20
+        self.focus.check_target(20, launcher=True)
+        self.assertEqual(self.current, 10)
+        self.current = 20
+        with self.assertRaisesRegex(RuntimeError, "切到前台"):
+            self.focus.check_target(20, launcher=True)
+        self.assertEqual([call.args for call in self.restore.call_args_list], [(10,), (10,)])
+
+    def test_rebound_expires_on_timeout_user_intervention_or_an_unrelated_transition(self):
+        now = self.enterContext(patch.object(native_focus.time, "monotonic", return_value=100.0))
+        klass = self.enterContext(patch.object(native_focus.win32gui, "GetClassName", return_value="TWINCONTROL"))
+        self.enterContext(patch.object(native_focus.win32gui, "GetWindowText", return_value="WeGame"))
+        for reason in ("time", "input", "third", "sibling", "identity", "role", "not_menu", "game", "finish"):
+            with self.subTest(reason=reason):
+                self.owners[20] = (2, 2)
+                self.restore.reset_mock()
+                klass.return_value = "TWINCONTROL"
+                focus = native_focus.LaunchFocus()
+                self._return_login_to_office(focus, switched=reason != "not_menu", launcher=reason != "game")
+                target = 20
+                if reason == "time":
+                    now.return_value += 2.1
+                elif reason == "input":
+                    self.input_tick.return_value += 1
+                elif reason == "third":
+                    self.current = 40
+                    focus.check_target(20, launcher=True)
+                elif reason == "sibling":
+                    target = 40
+                elif reason == "identity":
+                    self.owners[20] = (9, 9)
+                elif reason == "role":
+                    klass.return_value = "other"
+                elif reason == "finish":
+                    focus.finish_startup()
+                self.current = target
+                with self.assertRaisesRegex(RuntimeError, "切到前台"):
+                    focus.check_target(target, launcher=reason != "game")
+                self.restore.assert_called_once_with(10)
+
+    def test_rebound_stops_if_office_is_hidden_gone_or_windows_refuses_second_return(self):
+        self.enterContext(patch.object(native_focus.win32gui, "GetClassName", return_value="TWINCONTROL"))
+        self.enterContext(patch.object(native_focus.win32gui, "GetWindowText", return_value="WeGame"))
+        for reason in ("hidden", "gone", "refused"):
+            with self.subTest(reason=reason):
+                self.owners[10] = (1, 1)
+                self.restore.reset_mock()
+                focus = native_focus.LaunchFocus()
+                self._return_login_to_office(focus)
+                self.current = 20
+                self.restore.side_effect = None
+                if reason == "gone":
+                    del self.owners[10]
+                with patch.object(native_focus.win32gui, "IsWindowVisible", side_effect=lambda h: h != 10 or reason != "hidden"):
+                    with self.assertRaisesRegex(RuntimeError, "办公窗口"):
+                        focus.check_target(20, launcher=True)
+                self.assertEqual(self.restore.call_count, 2 if reason == "refused" else 1)
+
     def test_null_foreground_during_restore_can_settle_on_office_without_another_request(self):
         self.focus.before_transition()
         self.current = 20

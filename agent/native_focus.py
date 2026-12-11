@@ -32,6 +32,8 @@ class LaunchFocus:
         self._last_input = None
         self._pending = False
         self._transition_source = None
+        self._switched_menu = False
+        self._login_rebound = None
         self._idle_target = None
         self._launcher_windows = set()
         self._lock = RLock()
@@ -48,6 +50,8 @@ class LaunchFocus:
     def before_transition(self, source_hwnd: int | None = None) -> None:
         """Call immediately before starting the configured program or clicking its matched control."""
         with self._lock:
+            self._switched_menu = False
+            self._login_rebound = None
             current = _window_identity(win32gui.GetForegroundWindow())
             source = _window_identity(source_hwnd) if source_hwnd else None
             if not current:
@@ -87,12 +91,14 @@ class LaunchFocus:
             if self._pending and self._previous and _window_identity(win32gui.GetForegroundWindow()) == self._previous:
                 self._last_input = win32api.GetLastInputInfo()
 
-    def after_menu_switch(self, returned_tick: int) -> None:
-        """Accept only input already accounted for by the completed foreground loan."""
+    def after_menu_switch(self, returned_tick: int | None = None) -> None:
+        """Mark the confirmed switch; only a completed foreground loan can account for new input."""
         with self._lock:
-            if not self._pending or win32api.GetLastInputInfo() != returned_tick:
+            if not self._pending or (returned_tick is not None and win32api.GetLastInputInfo() != returned_tick):
                 raise RuntimeError("WeGame 切号归还前台时检测到新的输入，已暂停本轮")
-            self._last_input = returned_tick
+            if returned_tick is not None:
+                self._last_input = returned_tick
+            self._switched_menu = True
 
     def _check_input(self):
         if self._last_input is None or win32api.GetLastInputInfo() != self._last_input:
@@ -176,6 +182,21 @@ class LaunchFocus:
             hwnd = win32gui.GetForegroundWindow()
         return _window_identity(hwnd)
 
+    def _consume_login_rebound(self, launcher, target, current):
+        if self._login_rebound is None:
+            return False
+        login, office, tick, deadline = self._login_rebound
+        if (not launcher or target != login or self._previous != office or time.monotonic() >= deadline
+                or win32api.GetLastInputInfo() != tick
+                or (current not in (login, office) and win32gui.IsWindowVisible(current[0]))):
+            self._login_rebound = None
+            return False
+        if current != login:
+            return False
+        self._login_rebound = None
+        return (win32gui.IsWindowVisible(login[0]) and not win32gui.IsIconic(login[0])
+                and win32gui.GetClassName(login[0]) == "TWINCONTROL" and win32gui.GetWindowText(login[0]) == "WeGame")
+
     def check_target(self, hwnd: int, *, launcher: bool = False) -> None:
         """The caller must already have verified this HWND belongs to the bound target."""
         with self._lock:
@@ -211,6 +232,7 @@ class LaunchFocus:
                 raise RuntimeError("无法确认启动窗口或当前前台窗口")
             if launcher:
                 self._launcher_windows.add(target)
+            rebound = self._consume_login_rebound(launcher, target, current)
             if current == self._idle_target:
                 self._check_input()
             elif (not self._started_in_launcher or self._previous is not None or not self._transition_source
@@ -233,7 +255,7 @@ class LaunchFocus:
                 raise RuntimeError("目标进程的其他窗口已切到前台，已暂停本轮")
             if current == self._idle_target:
                 return
-            if not self._pending:
+            if not self._pending and not rebound:
                 if launcher and self._last_input is None and (current == self._initial_foreground or initial_empty):
                     self._adopt_initial_launcher(current)
                     return
@@ -247,6 +269,8 @@ class LaunchFocus:
                 if target != self._transition_source:
                     self._pending = False
                 return
+            switched_menu = self._switched_menu
+            self._switched_menu = False
             self._pending = False
             if (not previous or previous[2] == target[2] or _window_identity(previous[0]) != previous
                     or not win32gui.IsWindowVisible(previous[0]) or win32gui.IsIconic(previous[0])):
@@ -255,12 +279,25 @@ class LaunchFocus:
             # the game or override a switch to a different foreground application.
             self._check_input()
             if _window_identity(win32gui.GetForegroundWindow()) != current:
+                if rebound:
+                    raise RuntimeError("QQ 登录窗口再次激活后前台已变化，已暂停本轮")
                 return
             try:
                 win32gui.SetForegroundWindow(previous[0])
             except pywintypes.error:
                 pass  # Windows may legitimately refuse a focus request.
             actual = self._settled_foreground(win32gui.GetForegroundWindow())
+            if rebound:
+                self._check_input()
+                if actual != previous or not win32gui.IsWindowVisible(previous[0]) or win32gui.IsIconic(previous[0]):
+                    raise RuntimeError("QQ 登录窗口再次激活后未能归还原办公窗口，已暂停本轮")
+                return
+            if (actual == previous and switched_menu and launcher and target != self._transition_source
+                    and win32gui.GetClassName(hwnd) == "TWINCONTROL" and win32gui.GetWindowText(hwnd) == "WeGame"):
+                # WeGame can activate the same quick-login dialog twice while
+                # opening it. The second activation gets one short-lived return
+                # to the exact office that already received the first handoff.
+                self._login_rebound = (target, previous, self._last_input, time.monotonic() + 2)
             if actual == current:
                 # Give an active typist time to resume before permitting any
                 # targeted action with the game still in front of their work.
@@ -288,10 +325,14 @@ class LaunchFocus:
         with self._lock:
             self._pending = False
             self._transition_source = None
+            self._switched_menu = False
+            self._login_rebound = None
 
     def before_verified_exit(self, hwnd: int) -> None:
         """Begin a UID-verified close, keeping the last actual office as the return target."""
         with self._lock:
+            self._login_rebound = None
+            self._switched_menu = False
             target = _window_identity(hwnd)
             current = _window_identity(win32gui.GetForegroundWindow())
             if not target or not current or not desktop_ready():
